@@ -1,0 +1,76 @@
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod local_engines;
+pub mod mcp_server;
+pub mod registry_sync;
+pub mod remote_bridge;
+pub mod session;
+
+use serde_json::{Value, json};
+use std::{fs::File, io::Read, path::Path};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GatewayError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Local(String),
+    Gateway(Box<GatewayError>),
+}
+
+impl From<&str> for Error {
+    fn from(reason: &str) -> Self {
+        Self::Local(reason.to_owned())
+    }
+}
+
+pub fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).map_err(|_| "INPUT_OPEN_FAILED")?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
+    {
+        return Err("INVALID_FILE_OR_SIZE".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "INPUT_READ_FAILED")?;
+    if bytes.len() > limit {
+        return Err("INPUT_TOO_LARGE".into());
+    }
+    Ok(bytes)
+}
+
+pub fn failure(error: impl Into<Error>) -> Value {
+    let reason = match error.into() {
+        Error::Gateway(e) => {
+            return json!({"ok":false,"error":e.message,"message":e.message,"code":e.code,"data":e.data});
+        }
+        Error::Local(reason) => reason,
+    };
+    let detail = match reason.as_str() {
+        "OWNER_REQUIRED" => "Sync as the supplier owner with --supplier-access owner",
+        "SUPPORTER_LANE_REQUIRED" => "Sync with --lane and --lane-id for this action",
+        "DELEGATED_WORKSPACE_REQUIRED" => "Sync with --delegated-workspace <id>",
+        "TOKEN_ORIGIN_REQUIRED" | "TOKEN_ORIGIN_MISMATCH" => {
+            "Re-authenticate and set GEARUP_TOKEN_ORIGIN to the gateway origin"
+        }
+        _ => return json!({"ok":false,"error":reason}),
+    };
+    json!({"ok":false,"error":reason,"detail":detail})
+}
+
+pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Error::Local(format!("INVALID_FIELD_{key}")))
+}

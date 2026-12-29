@@ -1,0 +1,63 @@
+name: Rust CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy (locked, warnings denied)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test workspace (locked)
+        run: cargo test --locked
+      - name: License, zero-unsafe & zero-DB-driver guard
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess, sys
+
+          # 1. Verify #![forbid(unsafe_code)] in all 5 crate roots
+          for crate in ["gearup-media", "gearup-landing-validator", "gearup-ooxml", "gearup-floorplan", "gearup-mcp-cli"]:
+              lib_rs = pathlib.Path("crates", crate, "src", "lib.rs").read_text(encoding="utf-8")
+              assert "#![forbid(unsafe_code)]" in lib_rs, f"Missing forbid(unsafe_code) in {crate}"
+
+          # 2. Verify all transitive crate licenses are permissive & zero DB drivers
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], text=True))
+          forbidden_pkgs = {"mysql", "mysql_async", "sqlx", "diesel", "postgres", "tokio-postgres", "rusqlite", "lopdf"}
+          copyleft = ("GPL", "AGPL", "LGPL", "MPL")
+          bad_pkgs, bad_lic = [], []
+          for pkg in meta["packages"]:
+              name = pkg["name"]
+              if name in forbidden_pkgs:
+                  bad_pkgs.append(name)
+              lic = pkg.get("license") or ""
+              # Allow dual-license with a permissive OR alternative (e.g. MIT OR LGPL)
+              alternatives = [part.strip() for part in lic.replace("(", "").replace(")", "").split(" OR ")]
+              if lic and not any(all(c not in alt for c in copyleft) for alt in alternatives):
+                  bad_lic.append((name, lic))
+          assert not bad_pkgs, f"Forbidden packages present: {bad_pkgs}"
+          assert not bad_lic, f"Non-permissive licenses: {bad_lic}"
+          print(f"OSS_BOUNDARY_OK packages={len(meta['packages'])} bad_pkgs=0 bad_lic=0")
+          PY
