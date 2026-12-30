@@ -32,6 +32,15 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test workspace (locked)
         run: cargo test --locked
+      - name: Assert zero openssl-sys dependency
+        shell: bash
+        run: |
+          if cargo tree --workspace | grep -qi openssl-sys; then
+            echo "ERROR: openssl-sys found in cargo tree" >&2
+            cargo tree -i openssl-sys >&2 || true
+            exit 1
+          fi
+          echo "OPENSSL_SYS_ABSENT_OK"
       - name: License, zero-unsafe & zero-DB-driver guard
         shell: bash
         run: |
