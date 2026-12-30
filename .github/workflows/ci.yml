@@ -32,16 +32,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test workspace (locked)
         run: cargo test --locked
-      - name: Assert zero openssl-sys dependency
-        shell: bash
-        run: |
-          if cargo tree --workspace | grep -qi openssl-sys; then
-            echo "ERROR: openssl-sys found in cargo tree" >&2
-            cargo tree -i openssl-sys >&2 || true
-            exit 1
-          fi
-          echo "OPENSSL_SYS_ABSENT_OK"
-      - name: License, zero-unsafe & zero-DB-driver guard
+      - name: License, zero-unsafe, zero-OpenSSL & zero-DB-driver guard
         shell: bash
         run: |
           python3 - <<'PY'
@@ -52,9 +43,9 @@ jobs:
               lib_rs = pathlib.Path("crates", crate, "src", "lib.rs").read_text(encoding="utf-8")
               assert "#![forbid(unsafe_code)]" in lib_rs, f"Missing forbid(unsafe_code) in {crate}"
 
-          # 2. Verify all transitive crate licenses are permissive & zero DB drivers
+          # 2. Verify all transitive crate licenses are permissive, zero OpenSSL/native-tls & zero DB drivers
           meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], text=True))
-          forbidden_pkgs = {"mysql", "mysql_async", "sqlx", "diesel", "postgres", "tokio-postgres", "rusqlite", "lopdf"}
+          forbidden_pkgs = {"mysql", "mysql_async", "sqlx", "diesel", "postgres", "tokio-postgres", "rusqlite", "lopdf", "openssl-sys", "native-tls"}
           copyleft = ("GPL", "AGPL", "LGPL", "MPL")
           bad_pkgs, bad_lic = [], []
           for pkg in meta["packages"]:
