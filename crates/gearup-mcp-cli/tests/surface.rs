@@ -1382,7 +1382,7 @@ fn gateway_reasons_conflict_data_and_large_tool_results() {
         assert_eq!(error["code"], -32009);
         assert_eq!(error["data"], json!({"revision":39,"etag":"abc"}));
     }
-    for byte in [b'a', b'b'] {
+    for byte in *b"ab" {
         let reply = run(dir, &args, 0);
         let payload = reply["bytesBase64"].as_str().unwrap();
         assert_eq!(payload.len(), size);
