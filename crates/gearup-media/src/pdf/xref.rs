@@ -66,7 +66,7 @@ fn rows(dict: &Dict, source: &[u8], budget: &mut Budget) -> PdfResult<Vec<(usize
         return Err(Pdf);
     }
     let mut count = 0;
-    for pair in index.chunks_exact(2) {
+    for pair in index.as_chunks::<2>().0 {
         let n = pair[1].number()?;
         budget.charge_rows(n)?;
         count += n;
@@ -83,7 +83,7 @@ fn rows(dict: &Dict, source: &[u8], budget: &mut Budget) -> PdfResult<Vec<(usize
     )?;
     let mut bytes = data.as_slice();
     let mut entries = Vec::with_capacity(count);
-    for pair in index.chunks_exact(2) {
+    for pair in index.as_chunks::<2>().0 {
         let first = pair[0].number()?;
         for id in first..first + pair[1].number()? {
             let mut fields = [1, 0, 0];
