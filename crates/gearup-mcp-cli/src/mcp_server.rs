@@ -41,11 +41,14 @@ fn tool(name: &'static str, description: &'static str, fields: &str, required: &
             "lane" => json!({"type":"string","enum":LANES}),
             "input" if name == "gearup.run_action" => json!({"type":"object"}),
             "input" => json!({"type":"string","description":"File beneath GEARUP_FILE_ROOT"}),
+            "outDir" => {
+                json!({"type":"string","description":"Folder beneath GEARUP_FILE_ROOT. Defaults to gearup-remote"})
+            }
             "bytesBase64" | "bytes_base64" => json!({"type":"string","contentEncoding":"base64"}),
             "baseRevision" => json!({"type":["string","integer"]}),
             "width" | "height" | "expectedBytes" => json!({"type":"integer"}),
             "widthMm" | "depthMm" | "clearanceMm" => json!({"type":"number"}),
-            "userApproved" | "user_approved" => json!({"type":"boolean"}),
+            "userApproved" | "user_approved" | "force" => json!({"type":"boolean"}),
             "changes" | "placements" | "plan" | "cutRatios" | "rowEnergies" => {
                 json!({"type":"array"})
             }
@@ -102,6 +105,24 @@ fn tools() -> Vec<Tool> {
             "Run a registered action. Irreversible actions require both approval fields.",
             "actionId input confirmToken userApproved user_approved",
             &["actionId", "input"],
+        ),
+        tool(
+            "gearup.remote_info",
+            "Show the GearUp Remote installer for the current role (Host or Controller), its version, SHA-256 and launch page",
+            "",
+            &[],
+        ),
+        tool(
+            "gearup.remote_download",
+            "Download the role's GearUp Remote installer beneath GEARUP_FILE_ROOT and verify its SHA-256. Never starts it: the user runs it and accepts the session. force downloads again.",
+            "outDir force",
+            &[],
+        ),
+        tool(
+            "gearup.remote_launch_guide",
+            "Show the launch page for the current role, whether the verified installer is present, and the next step. Opens and starts nothing.",
+            "outDir",
+            &[],
         ),
         tool(
             "catalog.list_taxonomies",

@@ -3,7 +3,7 @@ use crate::{
     local_engines::TOOLS,
     mcp_server,
     registry_sync::{Caller, execute, switch_context, sync, whoami},
-    remote_bridge,
+    remote_app, remote_bridge,
     session::{Role, Scope, Session, SwitchTarget},
 };
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, value_parser};
@@ -93,6 +93,37 @@ fn command() -> Command {
                         .value_parser(value_parser!(SocketAddr)),
                 ),
         )
+        .subcommand(
+            group("remote")
+                .about("Get the GearUp Remote installer and launch page for the current role")
+                .subcommand(
+                    Command::new("info").about("Show the role's installer, version and SHA-256"),
+                )
+                .subcommand(
+                    Command::new("download")
+                        .about("Download the installer and verify its SHA-256. Never starts it")
+                        .arg(option("out-dir").default_value("."))
+                        .arg(
+                            option("force")
+                                .action(ArgAction::SetTrue)
+                                .help("Download again even if the verified file is present"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("launch")
+                        .about("Show the launch page, the local installer and the next step")
+                        .arg(
+                            option("out-dir")
+                                .default_value(".")
+                                .help("Folder to look for the installer in"),
+                        )
+                        .arg(
+                            option("open")
+                                .action(ArgAction::SetTrue)
+                                .help("Open the launch page in the default browser"),
+                        ),
+                ),
+        )
         .subcommand(Command::new("repl").about("Run commands interactively until quit or EOF"))
         .subcommand(
             Command::new("watch").about("Stream authenticated live reload events as JSON lines")
@@ -178,6 +209,9 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
         return switch_context(target).await;
     }
     let (op, args) = m.subcommand().ok_or("INVALID_COMMAND")?;
+    if name == "remote" {
+        return remote(op, args).await;
+    }
     let mut data = object(args)?;
     let tool = match (name, op) {
         ("actions", "discover") => {
@@ -228,6 +262,26 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
         }
     };
     execute(&tool, data, Caller::Cli).await
+}
+
+async fn remote(op: &str, m: &ArgMatches) -> Result<Value> {
+    match op {
+        "info" => execute("gearup.remote_info", json!({}), Caller::Cli).await,
+        "download" => {
+            let args = json!({"outDir":arg(m, "out-dir"),"force":m.get_flag("force")});
+            execute("gearup.remote_download", args, Caller::Cli).await
+        }
+        "launch" => {
+            let args = json!({"outDir":arg(m, "out-dir")});
+            let guide = execute("gearup.remote_launch_guide", args, Caller::Cli).await?;
+            Ok(if m.get_flag("open") {
+                remote_app::open_launch_page(guide).await
+            } else {
+                guide
+            })
+        }
+        _ => Err("INVALID_COMMAND".into()),
+    }
 }
 
 fn usage_error(err: clap::Error) -> Value {

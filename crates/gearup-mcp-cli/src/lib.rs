@@ -4,6 +4,7 @@ pub mod cli;
 pub mod local_engines;
 pub mod mcp_server;
 pub mod registry_sync;
+mod remote_app;
 pub mod remote_bridge;
 pub mod session;
 pub mod whoami;
@@ -83,6 +84,15 @@ pub fn failure(error: impl Into<Error>) -> Value {
             "Choose a listed scope with --role and --company, --supplier, or --lane and --lane-id"
         }
         "SCOPE_NOT_AUTHORIZED" => "This account cannot use that scope. Choose a listed one",
+        "REMOTE_UNAVAILABLE" => {
+            "GearUp Remote is switched off or has no released installer for this role. Try again later"
+        }
+        "REMOTE_ARTIFACT_ROLE_MISMATCH" => {
+            "The gateway named an installer that does not belong to this role. Nothing was downloaded"
+        }
+        "REMOTE_SHA256_MISMATCH" => {
+            "The installer does not match the announced SHA-256. Nothing was saved"
+        }
         "SWITCH_TARGET_REQUIRED" => {
             "Name a role, company, supplier, lane or delegated workspace to switch to"
         }

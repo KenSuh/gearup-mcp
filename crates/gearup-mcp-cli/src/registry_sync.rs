@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result, failure, field, local_engines, read_file, remote_bridge,
+    Error, Result, failure, field, local_engines, read_file, remote_app, remote_bridge,
     session::{self, Role, Scope, Session, Snapshot, SwitchTarget},
     whoami::WhoAmI,
 };
@@ -415,7 +415,7 @@ async fn whoami_for_session(pinned: Option<Role>, snapshot: &Snapshot) -> Result
     .await
 }
 
-/// First use of an MCP server without `--role`: signs in from the environment.
+/// First use of an MCP server without `--role`, or of `gearup remote`: signs in from the environment.
 async fn bootstrap() -> Result<()> {
     let server = known_server(None)?;
     if env::var_os("GEARUP_TOKEN").is_none() {
@@ -558,6 +558,22 @@ impl Session {
         Ok(action)
     }
 
+    /// What the gateway says about this role's GearUp Remote installer. A manifest cached before
+    /// that action existed does not list it, so the plain route answers instead.
+    async fn remote_download_info(&self, mcp: bool, snapshot: &Snapshot) -> Result<Value> {
+        let id = "remote.download_info";
+        match self.find(id) {
+            Ok(_) => {
+                let args = json!({"actionId":id,"input":{}});
+                self.run_action(args, mcp, snapshot).await
+            }
+            Err(Error::Local(reason)) if reason == "UNKNOWN_ACTION" => {
+                remote_bridge::remote_download_info(self).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn run_action(&self, args: Value, mcp: bool, snapshot: &Snapshot) -> Result<Value> {
         let id = field(&args, "actionId")?;
         let action = self.find(id)?;
@@ -667,8 +683,13 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
         }
         _ => {}
     }
+    let remote = remote_app::Operation::parse(name, &args, caller.is_mcp())?;
+    let signs_in = match caller {
+        Caller::Cli => remote.is_some(),
+        Caller::Mcp { pinned } => pinned.is_none(),
+    };
     let mut sign_in_error = None;
-    if matches!(caller, Caller::Mcp { pinned: None }) && snapshot == Snapshot::Missing {
+    if signs_in && snapshot == Snapshot::Missing {
         match bootstrap().await {
             Ok(()) => snapshot = Snapshot::read()?,
             Err(error) if name == "gearup.status" => sign_in_error = Some(failure(error)),
@@ -684,6 +705,11 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
         return Ok(status);
     }
     let session = session.ok_or("SYNC_REQUIRED")?;
+    if let Some(operation) = remote {
+        let mcp = caller.is_mcp();
+        let info = session.remote_download_info(mcp, &snapshot).await?;
+        return operation.run(&session, info, mcp).await;
+    }
     match name {
         "gearup.sync" => {
             let refresh = Refresh {

@@ -1,7 +1,7 @@
 use crate::{Result, field, read_file};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub struct EngineTool {
     pub name: &'static str,
@@ -139,6 +139,26 @@ pub fn scoped_path(path: &str, mcp: bool) -> Result<PathBuf> {
         return Err("PATH_OUTSIDE_ROOT".into());
     }
     Ok(target)
+}
+
+/// Like `scoped_path`, for a folder that may not exist yet. Nothing is created.
+pub fn scoped_output_dir(path: &str, mcp: bool) -> Result<PathBuf> {
+    let path = Path::new(path);
+    if !mcp {
+        return std::path::absolute(path).map_err(|_| "INVALID_PATH".into());
+    }
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err("PATH_OUTSIDE_ROOT".into());
+    }
+    let root = PathBuf::from(std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?);
+    // The missing part has no links to follow, so the part that exists decides.
+    let existing = path
+        .ancestors()
+        .find(|part| root.join(part).exists())
+        .and_then(Path::to_str)
+        .ok_or("INVALID_FILE_ROOT")?;
+    let missing = path.strip_prefix(existing).map_err(|_| "INVALID_PATH")?;
+    Ok(scoped_path(existing, mcp)?.join(missing))
 }
 
 pub fn validate_landing(input: &Value, mcp: bool) -> Result<Value> {

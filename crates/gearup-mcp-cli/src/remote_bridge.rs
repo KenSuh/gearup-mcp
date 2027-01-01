@@ -5,13 +5,14 @@ use crate::{
 };
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde_json::{Value, json};
-use std::{env, net::IpAddr, time::Duration};
+use std::{env, io, net::IpAddr, time::Duration};
 
 pub const MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_TOOL_RESPONSE_BYTES: usize = 68 * 1024 * 1024;
 const ERROR_LIMIT: usize = 1024 * 1024;
 const WHOAMI_LIMIT: usize = 1024 * 1024;
 const TRANSFER_LIMIT: usize = 96 * 1024 * 1024;
+const MAX_RELEASE_REDIRECTS: usize = 5;
 
 fn url(value: &str) -> Result<Url> {
     let u = Url::parse(value).map_err(|_| "INVALID_URL")?;
@@ -110,7 +111,12 @@ fn gateway(
     post: bool,
 ) -> Result<(RequestBuilder, Option<String>)> {
     let path = format!("/mcp/{}{suffix}", role.name());
-    let (mut req, used_origin) = authorized(server, token_origin, &path, post)?;
+    let (req, used_origin) = authorized(server, token_origin, &path, post)?;
+    Ok((scoped(req, role, scope)?, used_origin))
+}
+
+/// Adds the selected company, supplier, lane or workspace to a request.
+fn scoped(mut req: RequestBuilder, role: Role, scope: &Scope) -> Result<RequestBuilder> {
     if let Some(cookie) = scope.cookie(role)? {
         // The gateway reads the scope header first and falls back to the cookie.
         let header = match role {
@@ -127,7 +133,7 @@ fn gateway(
     if let Some(id) = &scope.delegated_workspace {
         req = req.header("x-delegated-workspace-id", id);
     }
-    Ok((req, used_origin))
+    Ok(req)
 }
 
 pub(crate) fn rpc_error(rpc: &mut Value) -> Option<Error> {
@@ -177,6 +183,105 @@ pub async fn manifest(
     let (request, used_origin) = gateway(server, token_origin, role, scope, "/manifest", false)?;
     let response = send(request.timeout(Duration::from_secs(30))).await?;
     Ok((body(response, MANIFEST_LIMIT).await?, used_origin))
+}
+
+/// Asks for the role's GearUp Remote installer without going through a registered action.
+pub(crate) async fn remote_download_info(session: &Session) -> Result<Value> {
+    let path = format!("/api/mcp/remote/download-info?role={}", session.role.name());
+    let (request, _) = authorized(
+        &session.server,
+        session.token_origin.as_deref(),
+        &path,
+        false,
+    )?;
+    let request = scoped(request, session.role, &session.scope)?;
+    let response = send(request.timeout(Duration::from_secs(30))).await?;
+    serde_json::from_slice(&body(response, ERROR_LIMIT).await?)
+        .map_err(|_| "INVALID_REMOTE_INFO".into())
+}
+
+/// Asks the gateway where the release at `path` is stored. This is the only request for a release
+/// that carries the token. A digest announced with the redirect has to be `sha256`.
+pub(crate) async fn release_location(session: &Session, path: &str, sha256: &str) -> Result<Url> {
+    let (request, _) = authorized(
+        &session.server,
+        session.token_origin.as_deref(),
+        path,
+        false,
+    )?;
+    let response = request
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| "NETWORK_ERROR")?;
+    let status = response.status().as_u16();
+    if status != 302 {
+        return Err(Error::Local(format!("HTTP_{status}")));
+    }
+    let announced = response.headers().get_all("x-gearup-release-sha256");
+    if announced
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(sha256.as_bytes()))
+    {
+        return Err("REMOTE_SHA256_MISMATCH".into());
+    }
+    redirect_target(&response)
+}
+
+fn redirect_target(response: &Response) -> Result<Url> {
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("INVALID_REDIRECT")?;
+    let target = response
+        .url()
+        .join(location)
+        .map_err(|_| "INVALID_REDIRECT")?;
+    url(target.as_str())
+}
+
+/// Streams a release into `sink`. The storage host is not the gateway, so this uses a client of
+/// its own and sends neither a token nor a cookie, on any redirect.
+pub(crate) async fn download_release(
+    mut target: Url,
+    limit: u64,
+    mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<()> {
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(30 * 60))
+        .build()
+        .map_err(|_| "CLIENT_INIT_FAILED")?;
+    for _ in 0..=MAX_RELEASE_REDIRECTS {
+        let mut response = client
+            .get(target)
+            .send()
+            .await
+            .map_err(|_| "NETWORK_ERROR")?;
+        if response.status().is_redirection() {
+            target = redirect_target(&response)?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(Error::Local(format!("HTTP_{}", response.status().as_u16())));
+        }
+        if response.content_length().is_some_and(|len| len > limit) {
+            return Err("RESPONSE_TOO_LARGE".into());
+        }
+        let mut left = limit;
+        while let Some(chunk) = response.chunk().await.map_err(|_| "BODY_READ_FAILED")? {
+            left = left
+                .checked_sub(chunk.len() as u64)
+                .ok_or("RESPONSE_TOO_LARGE")?;
+            sink(&chunk).map_err(|_| "OUTPUT_WRITE_FAILED")?;
+        }
+        return Ok(());
+    }
+    Err("TOO_MANY_REDIRECTS".into())
 }
 
 pub async fn call(session: &Session, name: &str, args: Value) -> Result<Value> {
@@ -346,4 +451,37 @@ pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    /// Without a Content-Length only the running total can stop an endless download.
+    #[tokio::test]
+    async fn a_release_without_a_length_stops_at_the_limit() {
+        for (limit, expected) in [(10, true), (9, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 4096]).unwrap();
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789";
+                socket.write_all(head.as_bytes()).unwrap();
+            });
+            let mut got = Vec::new();
+            let result = download_release(target, limit, |chunk| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await;
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), expected, "{result:?}");
+            assert!(got.len() as u64 <= limit);
+        }
+    }
 }
