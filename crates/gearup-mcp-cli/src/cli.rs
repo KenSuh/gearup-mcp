@@ -2,6 +2,7 @@ use crate::{
     Result, failure,
     local_engines::TOOLS,
     mcp_server,
+    oauth::{self, LoginOptions},
     registry_sync::{Caller, execute, switch_context, sync, whoami},
     remote_app, remote_bridge,
     session::{Role, Scope, Session, SwitchTarget},
@@ -14,6 +15,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
 
 fn option(key: &'static str) -> Arg {
@@ -32,7 +34,7 @@ fn group(name: &'static str) -> Command {
 fn command() -> Command {
     let mut root = group("gearup")
         .about("Run local GearUp engines and role-scoped gateway actions")
-        .after_help("Set GEARUP_TOKEN and GEARUP_TOKEN_ORIGIN (scheme, host and port) for initial gateway authentication or a change of origin. An MCP server without --role signs in on first use when GEARUP_SERVER is also set. GEARUP_SESSION_FILE overrides ~/.gearup/session.json. MCP file inputs require GEARUP_FILE_ROOT. HTTP MCP uses GEARUP_MCP_HTTP_SECRET or a generated Bearer secret printed to stderr. Use --input-json for operation parameters.")
+        .after_help("Sign in with 'gearup login', which keeps the tokens in GEARUP_CREDENTIALS_FILE or credentials.json beside the session file, or set GEARUP_TOKEN, which takes precedence. Set GEARUP_TOKEN and GEARUP_TOKEN_ORIGIN (scheme, host and port) for initial gateway authentication or a change of origin. An MCP server without --role signs in on first use when GEARUP_SERVER is also set. GEARUP_SESSION_FILE overrides ~/.gearup/session.json. MCP file inputs require GEARUP_FILE_ROOT. HTTP MCP uses GEARUP_MCP_HTTP_SECRET or a generated Bearer secret printed to stderr. Use --input-json for operation parameters.")
         .version(env!("CARGO_PKG_VERSION"))
         .arg(
             option("json")
@@ -41,6 +43,26 @@ fn command() -> Command {
                 .help("Compact JSON on stdout"),
         )
         .subcommand(Command::new("status").about("Show active scope, manifest digest and local engines"))
+        .subcommand(
+            Command::new("login")
+                .about("Sign in with the browser, store the tokens and sync the account")
+                .arg(option("server").required(true))
+                .arg(role("Detected from the account if omitted"))
+                .arg(
+                    option("no-open")
+                        .action(ArgAction::SetTrue)
+                        .help("Only print the sign-in address on stderr"),
+                )
+                .arg(
+                    option("timeout-secs")
+                        .default_value("300")
+                        .value_parser(value_parser!(u64).range(1..=3600))
+                        .help("How long to wait for the sign-in"),
+                ),
+        )
+        .subcommand(
+            Command::new("logout").about("Delete the stored login and session from this computer"),
+        )
         .subcommand(Scope::augment_args(
             Command::new("sync")
                 .about("Cache a role manifest from the gateway or an exported file")
@@ -191,6 +213,17 @@ fn object(m: &ArgMatches) -> Result<Value> {
 async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
     if name == "status" {
         return execute("gearup.status", json!({}), Caller::Cli).await;
+    }
+    if name == "login" {
+        let options = LoginOptions {
+            role: m.get_one::<Role>("role").copied(),
+            open_browser: !m.get_flag("no-open"),
+            wait: Duration::from_secs(*m.get_one::<u64>("timeout-secs").unwrap()),
+        };
+        return oauth::login(arg(m, "server").unwrap(), options).await;
+    }
+    if name == "logout" {
+        return oauth::logout().await;
     }
     if name == "sync" {
         return sync(

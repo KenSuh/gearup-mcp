@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+mod credentials;
 pub mod local_engines;
 pub mod mcp_server;
+mod oauth;
 pub mod registry_sync;
 mod remote_app;
 pub mod remote_bridge;
@@ -29,6 +31,11 @@ pub enum Error {
     Choice {
         reason: &'static str,
         roles: Vec<whoami::RoleEntry>,
+    },
+    /// The sign-in service refused. `code` is one of its documented codes, never its own words.
+    OAuth {
+        reason: &'static str,
+        code: Option<&'static str>,
     },
 }
 
@@ -58,12 +65,17 @@ pub fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 pub fn failure(error: impl Into<Error>) -> Value {
     let mut choices = None;
+    let mut oauth_code = None;
     let reason = match error.into() {
         Error::Gateway(e) => {
             return json!({"ok":false,"error":e.message,"message":e.message,"code":e.code,"data":e.data});
         }
         Error::Choice { reason, roles } => {
             choices = Some(roles);
+            reason.to_owned()
+        }
+        Error::OAuth { reason, code } => {
+            oauth_code = code;
             reason.to_owned()
         }
         Error::Local(reason) => reason,
@@ -76,6 +88,29 @@ pub fn failure(error: impl Into<Error>) -> Value {
         "DELEGATED_WORKSPACE_REQUIRED" => "Sync with --delegated-workspace <id>",
         "TOKEN_ORIGIN_REQUIRED" | "TOKEN_ORIGIN_MISMATCH" => {
             "Re-authenticate and set GEARUP_TOKEN_ORIGIN to the gateway origin"
+        }
+        "LOGIN_REQUIRED" => "The stored login has ended. Run 'gearup login --server <url>' again",
+        "LOGIN_DENIED" => "The sign-in was cancelled or refused in the browser",
+        "LOGIN_TIMEOUT" => "Nobody signed in in time. Run 'gearup login' again",
+        "LOGIN_STATE_MISMATCH" => {
+            "The browser returned an answer to a different sign-in. Nothing was saved"
+        }
+        "LOGIN_ORIGIN_MISMATCH" => {
+            "The server names a sign-in address on a different origin. Nothing was sent there"
+        }
+        "LOGIN_NOT_SUPPORTED" => "This server has no browser sign-in. Use GEARUP_TOKEN instead",
+        "LOGIN_EXCHANGE_FAILED" => "The server did not accept the sign-in. Nothing was saved",
+        "TOKEN_ENV_CONFLICT" => {
+            "GEARUP_TOKEN takes precedence over a stored login. Unset it before 'gearup login'"
+        }
+        "INVALID_CREDENTIALS" | "CREDENTIALS_UNAVAILABLE" => {
+            "The stored login cannot be used. Run 'gearup login --server <url>' or 'gearup logout'"
+        }
+        "CREDENTIALS_DIRECTORY_UNSAFE" => {
+            "Everybody can write to the folder of the credentials file. Choose a private folder"
+        }
+        "CREDENTIALS_PATH_CONFLICT" => {
+            "GEARUP_CREDENTIALS_FILE and GEARUP_SESSION_FILE must be different files"
         }
         "NO_AUTHORIZED_ROLE" => "This account has no GearUp role that MCP can use",
         "ROLE_SELECTION_REQUIRED" => "Choose one of the listed roles with --role",
@@ -101,6 +136,9 @@ pub fn failure(error: impl Into<Error>) -> Value {
     let mut value = json!({"ok":false,"error":reason,"detail":detail});
     if let Some(roles) = choices {
         value["roles"] = json!(roles);
+    }
+    if let Some(code) = oauth_code {
+        value["oauthError"] = json!(code);
     }
     value
 }

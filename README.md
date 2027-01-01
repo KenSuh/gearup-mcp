@@ -19,10 +19,13 @@ Open-source Rust workspace providing the **GearUp Unified MCP CLI (`gearup`)** a
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# Sign in. The token is only ever sent to GEARUP_TOKEN_ORIGIN.
+# Sign in with the browser. This also detects the role and company and syncs that role's manifest
+cargo run --locked -p gearup-mcp-cli -- login --server https://gearup.kr
+
+# Or sign in with a token. It is only ever sent to GEARUP_TOKEN_ORIGIN and takes precedence over a login
 export GEARUP_TOKEN=<token> GEARUP_TOKEN_ORIGIN=https://gearup.kr
 
-# Detect the role and company, then sync that role's manifest (no rebuild needed when platform actions/taxonomies evolve)
+# Sync again later (no rebuild needed when platform actions/taxonomies evolve)
 cargo run --locked -p gearup-mcp-cli -- sync --server https://gearup.kr
 
 # List every role, company, supplier, supporter lane and delegated workspace, then switch
@@ -39,13 +42,26 @@ cargo run --locked -p gearup-mcp-cli -- mcp
 
 # Start authenticated loopback Streamable HTTP MCP server
 cargo run --locked -p gearup-mcp-cli -- mcp --transport http --bind 127.0.0.1:0
+
+# Delete the stored login and session from this computer
+cargo run --locked -p gearup-mcp-cli -- logout
 ```
+
+## Browser Sign-in
+
+- `login` uses OAuth 2.1 with PKCE (S256) and a one-time callback on `127.0.0.1`. `--no-open` only prints the address, `--role` picks the role, and `--timeout-secs` (default 300) limits the wait.
+- The sign-in addresses must be on the server's own origin. Otherwise the command fails with `LOGIN_ORIGIN_MISMATCH` and sends nothing there.
+- The tokens are kept in `GEARUP_CREDENTIALS_FILE`, or else in `credentials.json` beside the session file (`~/.gearup`), with mode `0600` on Unix. No command prints them. A new folder and `~/.gearup` get mode `0700`. Another existing folder keeps its mode, but is refused if everybody can write to it.
+- A stored login is only used for the origin that issued it, and only while `GEARUP_TOKEN` is not set. `login` fails with `TOKEN_ENV_CONFLICT` while that variable is set.
+- A token is renewed within 60 seconds of its end, or once after a `401`. If the server refuses, the command fails with `LOGIN_REQUIRED`. If the server cannot be reached or has a fault, the login is kept and the error says so (`NETWORK_ERROR`, `HTTP_503`).
+- If the account has several roles and no default, `login` keeps the login and fails with `ROLE_SELECTION_REQUIRED`. Then run `sync --role <role>`.
+- `logout` deletes the local files. It does not revoke the tokens on the server.
 
 ## Roles and Scopes
 
 - `--role` is optional for `sync` and `mcp`. Without it, `sync` asks `GET /api/mcp/whoami`. If the account has several roles and no default, it fails with `ROLE_SELECTION_REQUIRED` and lists them. Several companies or lanes with none active give `SCOPE_SELECTION_REQUIRED`.
 - `mcp --role <role>` pins the server: every other role fails with `CROSS_ROLE_FORBIDDEN`. Without `--role`, the server follows the current session, and agents can use `gearup.whoami` and `gearup.switch_context`.
-- If there is no session yet, an MCP server without `--role` signs in on first use from `GEARUP_SERVER`, `GEARUP_TOKEN` and `GEARUP_TOKEN_ORIGIN`.
+- If there is no session yet, an MCP server without `--role` signs in on first use with the stored login, or from `GEARUP_SERVER`, `GEARUP_TOKEN` and `GEARUP_TOKEN_ORIGIN`.
 - Company owners and delegates, supplier owners and staff, and supporter lanes are checked locally before a call. The gateway remains the authority.
 - `sync --demand-access delegate` or `--supplier-access staff` caps the access on that company. The cap holds across `sync` and `switch`, whatever the gateway grants, until you ask for `owner` or select another company or role.
 

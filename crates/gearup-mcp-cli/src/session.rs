@@ -1,12 +1,12 @@
-use crate::{Result, read_file, registry_sync::Manifest, whoami::WhoAmI};
+use crate::{Result, credentials::missing, read_file, registry_sync::Manifest, whoami::WhoAmI};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
@@ -217,11 +217,39 @@ pub struct Session {
     pub available_context: Option<WhoAmI>,
 }
 
-fn path() -> Result<PathBuf> {
+pub(crate) fn path() -> Result<PathBuf> {
     env::var_os("GEARUP_SESSION_FILE")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".gearup/session.json")))
         .ok_or("SESSION_PATH_REQUIRED".into())
+}
+
+/// Locks a stable sibling inode. The data file itself is replaced by rename.
+fn lock(path: &Path) -> Result<File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|_| "SESSION_LOCK_FAILED")?;
+    lock.lock().map_err(|_| "SESSION_LOCK_FAILED")?;
+    Ok(lock)
+}
+
+/// Deletes the session file. Succeeds if there is none.
+pub(crate) fn remove() -> Result<()> {
+    let path = path()?;
+    if missing(&path) {
+        return Ok(());
+    }
+    let _held = lock(&path)?;
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err("SESSION_REMOVE_FAILED".into()),
+        _ => Ok(()),
+    }
 }
 
 #[derive(PartialEq)]
@@ -312,17 +340,7 @@ impl Session {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
         fs::create_dir_all(dir).map_err(|_| "SESSION_DIRECTORY_FAILED")?;
-        // Lock a stable sibling inode. The data file itself is replaced by rename.
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .map_err(|_| "SESSION_LOCK_FAILED")?;
-        lock.lock().map_err(|_| "SESSION_LOCK_FAILED")?;
+        let _held = lock(&path)?;
         let current = Snapshot::read()?;
         if let Some(expected) = expected {
             if &current != expected {
@@ -341,7 +359,7 @@ impl Session {
                 .settle_cap(&wanted, saved.as_ref().map(|s| &s.scope));
             // The cached grants tell an access the gateway lowered from a cap the user set.
             self.available_context = saved.and_then(|s| s.available_context);
-            crate::remote_bridge::credentials(&self.server, self.token_origin.as_deref())?;
+            crate::remote_bridge::pinned_token(&self.server, self.token_origin.as_deref())?;
         }
         let mut tmp = NamedTempFile::new_in(dir).map_err(|_| "SESSION_CREATE_FAILED")?;
         serde_json::to_writer(&mut tmp, self).map_err(|_| "SESSION_WRITE_FAILED")?;

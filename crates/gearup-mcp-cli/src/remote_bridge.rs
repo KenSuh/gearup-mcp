@@ -1,9 +1,11 @@
 use crate::{
     Error, Result,
+    credentials::Credentials,
+    oauth,
     session::{Role, Scope, Session},
     whoami::WhoAmI,
 };
-use reqwest::{Client, RequestBuilder, Response, Url};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde_json::{Value, json};
 use std::{env, io, net::IpAddr, time::Duration};
 
@@ -14,7 +16,7 @@ const WHOAMI_LIMIT: usize = 1024 * 1024;
 const TRANSFER_LIMIT: usize = 96 * 1024 * 1024;
 const MAX_RELEASE_REDIRECTS: usize = 5;
 
-fn url(value: &str) -> Result<Url> {
+pub(crate) fn url(value: &str) -> Result<Url> {
     let u = Url::parse(value).map_err(|_| "INVALID_URL")?;
     let host = u.host_str().ok_or("INVALID_URL")?;
     let local = host == "localhost"
@@ -40,7 +42,12 @@ pub fn server_url(server: &str) -> Result<String> {
     Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 
-fn client() -> Result<Client> {
+/// The scheme, host and port that a token is bound to.
+pub(crate) fn origin_of(value: &str) -> Result<String> {
+    Ok(url(value)?.origin().ascii_serialization())
+}
+
+pub(crate) fn client() -> Result<Client> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -62,7 +69,8 @@ fn configured_origin() -> Result<Option<String>> {
     }
 }
 
-pub(crate) fn credentials(server: &str, saved: Option<&str>) -> Result<Option<(String, String)>> {
+/// GEARUP_TOKEN and the origin it is pinned to.
+pub(crate) fn pinned_token(server: &str, saved: Option<&str>) -> Result<Option<(String, String)>> {
     let token = match env::var("GEARUP_TOKEN") {
         Err(env::VarError::NotPresent) => return Ok(None),
         Ok(token) if !token.trim().is_empty() => token,
@@ -73,33 +81,67 @@ pub(crate) fn credentials(server: &str, saved: Option<&str>) -> Result<Option<(S
         .as_deref()
         .or(saved)
         .ok_or("TOKEN_ORIGIN_REQUIRED")?;
-    if pin != url(server)?.origin().ascii_serialization() {
+    if pin != origin_of(server)? {
         return Err("TOKEN_ORIGIN_MISMATCH".into());
     }
     Ok(Some((token, pin.to_owned())))
 }
 
-/// Builds a request that carries the token only to its pinned origin.
+/// What a request may prove to the gateway. Each token is already checked against its origin.
+pub(crate) enum Auth {
+    Anonymous,
+    /// GEARUP_TOKEN. It comes before a stored login.
+    Pinned {
+        token: String,
+        origin: String,
+    },
+    /// A login stored by `gearup login`, which can be renewed.
+    Login(Box<Credentials>),
+}
+
+impl Auth {
+    fn for_server(server: &str, token_origin: Option<&str>) -> Result<Self> {
+        if let Some((token, origin)) = pinned_token(server, token_origin)? {
+            return Ok(Self::Pinned { token, origin });
+        }
+        let login = Credentials::for_origin(&origin_of(server)?)?;
+        Ok(login.map_or(Self::Anonymous, |login| Self::Login(Box::new(login))))
+    }
+
+    /// The origin a session keeps for GEARUP_TOKEN. A stored login has its own and never sets it.
+    pub(crate) fn pin(self) -> Option<String> {
+        match self {
+            Self::Pinned { origin, .. } => Some(origin),
+            Self::Anonymous | Self::Login(_) => None,
+        }
+    }
+
+    pub(crate) fn is_authenticated(&self) -> bool {
+        !matches!(self, Self::Anonymous)
+    }
+}
+
+/// Whether there is a token for this server, from the environment or from a login.
+pub(crate) fn can_sign_in(server: &str) -> Result<bool> {
+    Ok(env::var_os("GEARUP_TOKEN").is_some()
+        || Credentials::for_origin(&origin_of(server)?)?.is_some())
+}
+
+/// Builds a request and finds the token for its server. The token is added when it is sent.
 fn authorized(
     server: &str,
     token_origin: Option<&str>,
     path: &str,
     post: bool,
-) -> Result<(RequestBuilder, Option<String>)> {
-    let auth = credentials(server, token_origin)?;
+) -> Result<(RequestBuilder, Auth)> {
+    let auth = Auth::for_server(server, token_origin)?;
     let endpoint = format!("{}{path}", server_url(server)?);
-    let mut req = if post {
+    let req = if post {
         client()?.post(endpoint)
     } else {
         client()?.get(endpoint)
     };
-    let used_origin = if let Some((token, origin)) = auth {
-        req = req.bearer_auth(token);
-        Some(origin)
-    } else {
-        None
-    };
-    Ok((req, used_origin))
+    Ok((req, auth))
 }
 
 fn gateway(
@@ -109,10 +151,10 @@ fn gateway(
     scope: &Scope,
     suffix: &str,
     post: bool,
-) -> Result<(RequestBuilder, Option<String>)> {
+) -> Result<(RequestBuilder, Auth)> {
     let path = format!("/mcp/{}{suffix}", role.name());
-    let (req, used_origin) = authorized(server, token_origin, &path, post)?;
-    Ok((scoped(req, role, scope)?, used_origin))
+    let (req, auth) = authorized(server, token_origin, &path, post)?;
+    Ok((scoped(req, role, scope)?, auth))
 }
 
 /// Adds the selected company, supplier, lane or workspace to a request.
@@ -141,8 +183,38 @@ pub(crate) fn rpc_error(rpc: &mut Value) -> Option<Error> {
     serde_json::from_value(error).ok().map(Error::Gateway)
 }
 
-async fn send(request: RequestBuilder) -> Result<Response> {
-    let res = request.send().await.map_err(|_| "NETWORK_ERROR")?;
+async fn deliver(request: RequestBuilder) -> Result<Response> {
+    request.send().await.map_err(|_| "NETWORK_ERROR".into())
+}
+
+/// Sends a request with its token. A stored login is renewed at most once: before the request if
+/// it is about to expire, otherwise after a 401, which then repeats the request.
+async fn transmit(request: RequestBuilder, auth: &Auth) -> Result<Response> {
+    let login = match auth {
+        Auth::Anonymous => return deliver(request).await,
+        Auth::Pinned { token, .. } => return deliver(request.bearer_auth(token)).await,
+        Auth::Login(login) => login.as_ref(),
+    };
+    let response = if login.expires_soon() && login.refresh_token.is_some() {
+        let renewed = oauth::renew(login.clone()).await?;
+        deliver(request.bearer_auth(renewed.access_token)).await?
+    } else {
+        let again = request.try_clone().ok_or("REQUEST_NOT_REPEATABLE")?;
+        let response = deliver(request.bearer_auth(&login.access_token)).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let renewed = oauth::renew(login.clone()).await?;
+        deliver(again.bearer_auth(renewed.access_token)).await?
+    };
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err("LOGIN_REQUIRED".into());
+    }
+    Ok(response)
+}
+
+async fn send(request: RequestBuilder, auth: &Auth) -> Result<Response> {
+    let res = transmit(request, auth).await?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let bytes = body(res, ERROR_LIMIT).await?;
@@ -156,7 +228,7 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     Ok(res)
 }
 
-async fn body(mut res: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn body(mut res: Response, limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|_| "BODY_READ_FAILED")? {
         if chunk.len() > limit - out.len() {
@@ -168,34 +240,34 @@ async fn body(mut res: Response, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub async fn whoami(server: &str, token_origin: Option<&str>) -> Result<(WhoAmI, Option<String>)> {
-    let (request, used_origin) = authorized(server, token_origin, "/api/mcp/whoami", false)?;
-    let response = send(request.timeout(Duration::from_secs(30))).await?;
+    let (request, auth) = authorized(server, token_origin, "/api/mcp/whoami", false)?;
+    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
     let who = WhoAmI::parse(&body(response, WHOAMI_LIMIT).await?)?;
-    Ok((who, used_origin))
+    Ok((who, auth.pin()))
 }
 
-pub async fn manifest(
+pub(crate) async fn manifest(
     server: &str,
     role: Role,
     scope: &Scope,
     token_origin: Option<&str>,
-) -> Result<(Vec<u8>, Option<String>)> {
-    let (request, used_origin) = gateway(server, token_origin, role, scope, "/manifest", false)?;
-    let response = send(request.timeout(Duration::from_secs(30))).await?;
-    Ok((body(response, MANIFEST_LIMIT).await?, used_origin))
+) -> Result<(Vec<u8>, Auth)> {
+    let (request, auth) = gateway(server, token_origin, role, scope, "/manifest", false)?;
+    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
+    Ok((body(response, MANIFEST_LIMIT).await?, auth))
 }
 
 /// Asks for the role's GearUp Remote installer without going through a registered action.
 pub(crate) async fn remote_download_info(session: &Session) -> Result<Value> {
     let path = format!("/api/mcp/remote/download-info?role={}", session.role.name());
-    let (request, _) = authorized(
+    let (request, auth) = authorized(
         &session.server,
         session.token_origin.as_deref(),
         &path,
         false,
     )?;
     let request = scoped(request, session.role, &session.scope)?;
-    let response = send(request.timeout(Duration::from_secs(30))).await?;
+    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
     serde_json::from_slice(&body(response, ERROR_LIMIT).await?)
         .map_err(|_| "INVALID_REMOTE_INFO".into())
 }
@@ -203,17 +275,13 @@ pub(crate) async fn remote_download_info(session: &Session) -> Result<Value> {
 /// Asks the gateway where the release at `path` is stored. This is the only request for a release
 /// that carries the token. A digest announced with the redirect has to be `sha256`.
 pub(crate) async fn release_location(session: &Session, path: &str, sha256: &str) -> Result<Url> {
-    let (request, _) = authorized(
+    let (request, auth) = authorized(
         &session.server,
         session.token_origin.as_deref(),
         path,
         false,
     )?;
-    let response = request
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|_| "NETWORK_ERROR")?;
+    let response = transmit(request.timeout(Duration::from_secs(30)), &auth).await?;
     let status = response.status().as_u16();
     if status != 302 {
         return Err(Error::Local(format!("HTTP_{status}")));
@@ -285,7 +353,7 @@ pub(crate) async fn download_release(
 }
 
 pub async fn call(session: &Session, name: &str, args: Value) -> Result<Value> {
-    let (request, _) = gateway(
+    let (request, auth) = gateway(
         &session.server,
         session.token_origin.as_deref(),
         session.role,
@@ -301,7 +369,7 @@ pub async fn call(session: &Session, name: &str, args: Value) -> Result<Value> {
             "jsonrpc":"2.0", "id":1, "method":"tools/call",
             "params":{"name":name,"arguments":args}
         }));
-    let response = send(request).await?;
+    let response = send(request, &auth).await?;
     let mut rpc: Value = if is_sse(&response) {
         events(response, |v| Ok(v["id"] == 1))
             .await?
@@ -374,7 +442,7 @@ async fn events(
 }
 
 async fn event_stream(session: &Session) -> Result<Response> {
-    let (request, _) = gateway(
+    let (request, auth) = gateway(
         &session.server,
         session.token_origin.as_deref(),
         session.role,
@@ -386,6 +454,7 @@ async fn event_stream(session: &Session) -> Result<Response> {
         request
             .timeout(Duration::from_secs(330))
             .header("accept", "text/event-stream"),
+        &auth,
     )
     .await?;
     if !is_sse(&response) {
@@ -436,7 +505,7 @@ pub async fn download(presigned: &str) -> Result<Vec<u8>> {
     let req = client()?
         .get(url(presigned)?)
         .timeout(Duration::from_secs(120));
-    body(send(req).await?, TRANSFER_LIMIT).await
+    body(send(req, &Auth::Anonymous).await?, TRANSFER_LIMIT).await
 }
 
 pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
@@ -448,6 +517,7 @@ pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
             .put(url(presigned)?)
             .timeout(Duration::from_secs(120))
             .body(data),
+        &Auth::Anonymous,
     )
     .await?;
     Ok(())

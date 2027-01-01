@@ -1,5 +1,6 @@
 use crate::{
-    Error, Result, failure, field, local_engines, read_file, remote_app, remote_bridge,
+    Error, Result, credentials, failure, field, local_engines, read_file, remote_app,
+    remote_bridge::{self, Auth},
     session::{self, Role, Scope, Session, Snapshot, SwitchTarget},
     whoami::WhoAmI,
 };
@@ -199,7 +200,8 @@ pub async fn sync(
     let snapshot = Snapshot::read()?;
     let saved_origin = snapshot.saved_origin();
     let Some(role) = role else {
-        return connect(server, None, &scope, None, &snapshot, saved_origin).await;
+        let session = connect(server, None, &scope, None, &snapshot, saved_origin).await?;
+        return Ok(session::status(Some(&session), None));
     };
     let server = remote_bridge::server_url(server)?;
     scope.cookie(role)?;
@@ -215,6 +217,17 @@ pub async fn sync(
     refresh.run(&snapshot, saved_origin).await
 }
 
+/// Syncs the account of a login that was just stored.
+pub(crate) async fn sign_in(server: &str, role: Option<Role>) -> Result<Value> {
+    let snapshot = Snapshot::read()?;
+    let saved_origin = snapshot.saved_origin();
+    let wanted = Scope::default();
+    let session = connect(server, role, &wanted, None, &snapshot, saved_origin).await?;
+    let mut status = session::status(Some(&session), None);
+    status["scope"] = json!(session.scope);
+    Ok(status)
+}
+
 /// Resolves the role and scope through whoami, then caches that role's manifest.
 async fn connect(
     server: &str,
@@ -223,7 +236,7 @@ async fn connect(
     current: Option<&Session>,
     expected: &Snapshot,
     saved_origin: Option<String>,
-) -> Result<Value> {
+) -> Result<Session> {
     let server = remote_bridge::server_url(server)?;
     let (who, _) = remote_bridge::whoami(&server, saved_origin.as_deref()).await?;
     let role = who.choose_role(role)?;
@@ -231,18 +244,17 @@ async fn connect(
     let mut scope = who.resolve(role, wanted, current)?;
     let saved = expected.saved_for(&server, role);
     scope.settle_cap(wanted, saved.as_ref().map(|s| &s.scope));
-    let (manifest, used_origin) =
-        fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
+    let (manifest, auth) = fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
     let mut session = Session {
         server,
-        token_origin: used_origin.or(saved_origin),
+        token_origin: auth.pin().or(saved_origin),
         role,
         scope,
         manifest,
         available_context: Some(who.choices()),
     };
     session.save(Some(expected))?;
-    Ok(session::status(Some(&session), None))
+    Ok(session)
 }
 
 async fn fetch_manifest(
@@ -250,9 +262,9 @@ async fn fetch_manifest(
     role: Role,
     scope: &Scope,
     saved_origin: Option<&str>,
-) -> Result<(Manifest, Option<String>)> {
-    let (bytes, used_origin) = remote_bridge::manifest(server, role, scope, saved_origin).await?;
-    Ok((Manifest::parse(&bytes, role, false)?, used_origin))
+) -> Result<(Manifest, Auth)> {
+    let (bytes, auth) = remote_bridge::manifest(server, role, scope, saved_origin).await?;
+    Ok((Manifest::parse(&bytes, role, false)?, auth))
 }
 
 /// A sync whose role is already known. The manifest comes first, so gateways without whoami keep
@@ -280,12 +292,12 @@ impl Refresh<'_> {
         };
         scope.settle_cap(&self.wanted, self.saved.as_ref());
         scope.cookie(self.role)?;
-        let (manifest, used_origin) =
+        let (manifest, auth) =
             fetch_manifest(&server, self.role, &scope, saved_origin.as_deref()).await?;
-        let authenticated = used_origin.is_some();
+        let authenticated = auth.is_authenticated();
         let mut session = Session {
             server,
-            token_origin: used_origin.or(saved_origin),
+            token_origin: auth.pin().or(saved_origin),
             role: self.role,
             scope,
             manifest,
@@ -337,7 +349,7 @@ async fn switch(target: SwitchTarget, pinned: Option<Role>, snapshot: &Snapshot)
     }
     let server = known_server(session.as_ref())?;
     let saved_origin = session.as_ref().and_then(|s| s.token_origin.clone());
-    connect(
+    let session = connect(
         &server,
         role,
         &wanted,
@@ -345,7 +357,8 @@ async fn switch(target: SwitchTarget, pinned: Option<Role>, snapshot: &Snapshot)
         snapshot,
         saved_origin,
     )
-    .await
+    .await?;
+    Ok(session::status(Some(&session), None))
 }
 
 pub async fn switch_context(target: SwitchTarget) -> Result<Value> {
@@ -353,9 +366,12 @@ pub async fn switch_context(target: SwitchTarget) -> Result<Value> {
 }
 
 fn known_server(session: Option<&Session>) -> Result<String> {
-    match session {
-        Some(session) => Ok(session.server.clone()),
-        None => env::var("GEARUP_SERVER").map_err(|_| "SYNC_REQUIRED".into()),
+    if let Some(session) = session {
+        return Ok(session.server.clone());
+    }
+    match env::var("GEARUP_SERVER") {
+        Ok(server) => Ok(server),
+        Err(_) => credentials::login_server()?.ok_or_else(|| "SYNC_REQUIRED".into()),
     }
 }
 
@@ -415,10 +431,11 @@ async fn whoami_for_session(pinned: Option<Role>, snapshot: &Snapshot) -> Result
     .await
 }
 
-/// First use of an MCP server without `--role`, or of `gearup remote`: signs in from the environment.
+/// First use of an MCP server without `--role`, or of `gearup remote`: signs in from the
+/// environment or with the stored login.
 async fn bootstrap() -> Result<()> {
     let server = known_server(None)?;
-    if env::var_os("GEARUP_TOKEN").is_none() {
+    if !remote_bridge::can_sign_in(&server)? {
         return Err("SYNC_REQUIRED".into());
     }
     match connect(

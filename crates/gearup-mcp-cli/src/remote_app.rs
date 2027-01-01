@@ -5,6 +5,7 @@ use crate::{
     remote_bridge,
     session::{Role, Session},
 };
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -357,14 +358,31 @@ async fn open_in_browser(url: &str) -> Result<()> {
     {
         return Err("UNSAFE_URL".into());
     }
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "windows") {
+    if cfg!(target_os = "windows") {
         // The empty argument is the window title that `start` expects first.
-        ("cmd", &["/C", "start", ""])
-    } else if cfg!(target_os = "macos") {
-        ("open", &[])
+        start_browser("cmd", &["/C", "start", ""], url).await
     } else {
-        ("xdg-open", &[])
-    };
+        start_browser(LAUNCHER, &[], url).await
+    }
+}
+
+const LAUNCHER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// Opens the sign-in page of `gearup login`. Its query needs & and %, so on Windows it goes to a
+/// program that does not interpret them.
+pub(crate) async fn open_sign_in_page(url: &Url) -> Result<()> {
+    if cfg!(target_os = "windows") {
+        start_browser("rundll32", &["url.dll,FileProtocolHandler"], url.as_str()).await
+    } else {
+        start_browser(LAUNCHER, &[], url.as_str()).await
+    }
+}
+
+async fn start_browser(program: &str, args: &[&str], url: &str) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .arg(url)
