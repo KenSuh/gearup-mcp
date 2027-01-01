@@ -1145,6 +1145,150 @@ fn sync_tool_notices_a_changed_grant() {
 }
 
 #[test]
+fn a_user_access_cap_holds_until_the_user_lifts_it() {
+    let demand = (demand_entry(), demand_manifest(), "companies", "delegate");
+    let supplier = (supplier_entry(), supplier_manifest(), "suppliers", "staff");
+    for (entry, manifest, list, narrow) in [demand, supplier] {
+        let role = entry["role"].as_str().unwrap().to_owned();
+        let (scope_flag, access_flag, access_key, own, other) = if role == "demand" {
+            ("--company", "--demand-access", "demandAccess", "101", "202")
+        } else {
+            (
+                "--supplier",
+                "--supplier-access",
+                "supplierAccess",
+                "SUP001",
+                "SUP002",
+            )
+        };
+        let private = format!("{role}.private");
+        let switch_action = format!("{role}.company.switch");
+        // What whoami grants on the own company. None makes whoami unavailable.
+        let grant = Arc::new(Mutex::new(Some("owner")));
+        let current = grant.clone();
+        let document = manifest.clone();
+        let gateway = Gateway::new(move |request| {
+            let Some(access) = *current.lock().unwrap() else {
+                if request.is(WHOAMI) {
+                    return (404, String::new());
+                }
+                return standard(request, &Value::Null, std::slice::from_ref(&manifest));
+            };
+            let mut entry = entry.clone();
+            entry["activeAccess"] = json!(access);
+            entry[list][0]["access"] = json!(access);
+            entry[list][1]["access"] = json!("owner");
+            standard(
+                request,
+                &who(vec![entry], None),
+                std::slice::from_ref(&manifest),
+            )
+        });
+        let cli = Cli::new(&gateway);
+        let file = cli.dir.path().join("m.json");
+        fs::write(file, document.to_string()).unwrap();
+        let sync = ["--role", role.as_str()];
+        let select = ["--role", role.as_str(), scope_flag, own];
+        let check = |expected: &str, step: &str| {
+            let status = cli.run(&["status"], 0);
+            assert_eq!(status[access_key], expected, "{role} {step}");
+            let found = cli.run(&["actions", "discover"], 0).to_string();
+            assert_eq!(
+                found.contains(&private),
+                expected == "owner",
+                "{role} {step}"
+            );
+        };
+        let refresh = |path: &str| {
+            match path {
+                "switch" => cli.run(&["switch", "--role", &role], 0),
+                "switch to the same company" => cli.run(&["switch", scope_flag, own], 0),
+                "sync with a role" => cli.sync(&sync, 0),
+                "sync with a role and company" => cli.sync(&select, 0),
+                "sync without flags" => cli.sync(&[], 0),
+                "sync tool" => cli.mcp(&[], None).call("gearup.sync", json!({})),
+                "switch action" => cli.action(&switch_action, json!({"id":own}), 0),
+                _ => unreachable!(),
+            };
+        };
+        let paths = [
+            "switch",
+            "switch to the same company",
+            "sync with a role",
+            "sync with a role and company",
+            "sync without flags",
+            "sync tool",
+            "switch action",
+        ];
+        for path in paths {
+            // A cap the user set holds whatever the gateway grants in between.
+            *grant.lock().unwrap() = Some("owner");
+            cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+            check(narrow, "capped");
+            for access in ["owner", narrow, "owner"] {
+                *grant.lock().unwrap() = Some(access);
+                refresh(path);
+                check(narrow, path);
+            }
+            assert_eq!(
+                cli.action(&private, json!({}), 1)["error"],
+                "OWNER_REQUIRED"
+            );
+
+            // Asking for owner lifts it. From then on the access follows the gateway.
+            cli.sync(&[&sync[..], &[access_flag, "owner"]].concat(), 0);
+            check("owner", "lifted");
+            for access in [narrow, "owner"] {
+                *grant.lock().unwrap() = Some(access);
+                refresh(path);
+                check(access, path);
+            }
+        }
+
+        // The cap also holds if it was set while the gateway granted no more than that.
+        *grant.lock().unwrap() = Some(narrow);
+        cli.sync(&[&sync[..], &[access_flag, narrow]].concat(), 0);
+        *grant.lock().unwrap() = Some("owner");
+        refresh("switch");
+        check(narrow, "capped while narrow");
+
+        // It outlives a missing whoami and a manifest import.
+        *grant.lock().unwrap() = None;
+        refresh("sync with a role");
+        check(narrow, "whoami unavailable");
+        cli.sync(&["--manifest-file", "m.json", scope_flag, own], 0);
+        check(narrow, "manifest import");
+        *grant.lock().unwrap() = Some("owner");
+        refresh("sync with a role");
+        check(narrow, "whoami back");
+
+        // It belongs to one company: another one starts without it, by every way of switching.
+        for by_action in [false, true] {
+            cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+            if by_action {
+                cli.action(&switch_action, json!({"id":other}), 0);
+            } else {
+                cli.run(&["switch", scope_flag, other], 0);
+            }
+            check("owner", "other company");
+            assert!(cli.saved()["scope"]["accessCap"].is_null());
+        }
+        cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+        cli.sync(&[&sync[..], &[scope_flag, other]].concat(), 0);
+        check("owner", "other company by sync");
+
+        // Sessions saved before the cap had its own field still show it: less than was granted.
+        cli.sync(&select, 0);
+        let mut old = cli.saved();
+        old["scope"][access_key] = json!(narrow);
+        assert!(old["scope"]["accessCap"].is_null());
+        fs::write(cli.session_path(), old.to_string()).unwrap();
+        refresh("switch");
+        check(narrow, "older session");
+    }
+}
+
+#[test]
 fn sessions_from_before_whoami_still_load() {
     let gateway = Gateway::account(json!({}), vec![demand_manifest()]);
     let cli = Cli::new(&gateway);

@@ -61,9 +61,43 @@ pub struct Scope {
     pub lane_id: Option<String>,
     #[arg(long, help = "Delegated supplier workspace ID for a supporter")]
     pub delegated_workspace: Option<String>,
+    /// The narrower access the user asked for on this company or supplier. The access fields follow
+    /// the gateway but never exceed it. Only the user lifts it, or leaving the company.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_cap: Option<String>,
 }
 
 impl Scope {
+    /// Settles the access cap of this newly chosen scope and applies it. An access named in
+    /// `wanted` decides. Otherwise the cap in `saved` holds unless another company was chosen.
+    pub(crate) fn settle_cap(&mut self, wanted: &Self, saved: Option<&Self>) {
+        fn same(a: &Option<String>, b: &Option<String>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        let held = saved
+            .filter(|s| same(&s.company, &self.company) && same(&s.supplier, &self.supplier))
+            .and_then(|s| s.access_cap.as_deref());
+        let cap = wanted.access().or(held).map(str::to_owned);
+        self.access_cap = None;
+        match cap.as_deref() {
+            Some("delegate") => self.demand_access.clone_from(&cap),
+            Some("staff") => self.supplier_access.clone_from(&cap),
+            _ => return,
+        }
+        self.access_cap = cap;
+    }
+
+    /// This selection without an access, for callers that did not hear one from the user.
+    pub(crate) fn without_access(&self) -> Self {
+        Self {
+            demand_access: None,
+            supplier_access: None,
+            access_cap: None,
+            ..self.clone()
+        }
+    }
+
     /// Fills what this scope leaves out from `saved`. An access or a lane ID only follows the
     /// company or lane it was saved for.
     pub(crate) fn inherit(mut self, saved: &Self) -> Self {
@@ -231,14 +265,21 @@ impl Snapshot {
             Self::Unreadable { .. } => return Err("SESSION_UNAVAILABLE".into()),
             Self::Bytes(bytes) => bytes,
         };
-        let session: Session = serde_json::from_slice(bytes).map_err(|_| "INVALID_SESSION")?;
+        let mut session: Session = serde_json::from_slice(bytes).map_err(|_| "INVALID_SESSION")?;
         if role.is_some_and(|r| r != session.role) {
             return Err("CROSS_ROLE_FORBIDDEN".into());
         }
         session.manifest.check(session.role)?;
         session.scope.cookie(session.role)?;
         crate::remote_bridge::server_url(&session.server)?;
+        session.recover_cap();
         Ok(Some(session))
+    }
+
+    /// The saved scope, if it belongs to this server and role.
+    pub(crate) fn saved_scope(&self, server: &str, role: Role) -> Option<Scope> {
+        let session = self.session(None).ok().flatten()?;
+        (session.server == server && session.role == role).then_some(session.scope)
     }
 
     pub(crate) fn saved_origin(&self) -> Option<String> {
@@ -247,6 +288,18 @@ impl Snapshot {
 }
 
 impl Session {
+    /// Sessions saved before the cap had its own field only show it as an access below the grant.
+    fn recover_cap(&mut self) {
+        let narrowed = match &self.available_context {
+            Some(who) => who.granted_access(self.role, &self.scope) == Some("owner"),
+            None => true,
+        };
+        if self.scope.access_cap.is_none() && narrowed {
+            let saved = self.scope.clone();
+            self.scope.settle_cap(&saved, None);
+        }
+    }
+
     pub fn load(role: Option<Role>) -> Result<Option<Self>> {
         Snapshot::read()?.session(role)
     }

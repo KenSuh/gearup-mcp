@@ -184,10 +184,13 @@ pub async fn sync(
             None => manifest_role(&bytes)?,
         };
         scope.cookie(role)?;
+        let snapshot = Snapshot::read()?;
+        let mut kept = scope.clone();
+        kept.settle_cap(&scope, snapshot.saved_scope(&server, role).as_ref());
         let mut session = Session {
             server,
             role,
-            scope,
+            scope: kept,
             token_origin: None,
             manifest: Manifest::parse(&bytes, role, true)?,
             available_context: None,
@@ -210,8 +213,7 @@ pub async fn sync(
     let refresh = Refresh {
         server: &server,
         role,
-        recheck_access: scope.access().is_none()
-            && saved.as_ref().is_some_and(Session::access_is_derived),
+        ask_whoami: false,
         wanted: scope,
         context: saved.as_ref().and_then(|s| s.available_context.clone()),
         saved: saved.map(|s| s.scope),
@@ -232,7 +234,8 @@ async fn connect(
     let (who, _) = remote_bridge::whoami(&server, saved_origin.as_deref()).await?;
     let role = who.choose_role(role)?;
     let current = current.filter(|s| s.role == role).map(|s| &s.scope);
-    let scope = who.resolve(role, wanted, current)?;
+    let mut scope = who.resolve(role, wanted, current)?;
+    scope.settle_cap(wanted, expected.saved_scope(&server, role).as_ref());
     let (manifest, used_origin) =
         fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
     let mut session = Session {
@@ -263,23 +266,24 @@ async fn fetch_manifest(
 struct Refresh<'a> {
     server: &'a str,
     role: Role,
-    /// What the caller named.
+    /// What the caller named. An access in here is always the user's own word.
     wanted: Scope,
     /// The scope this sync replaces, if it belongs to the same server and role. It supplies what
     /// `wanted` leaves out, from the first request on.
     saved: Option<Scope>,
     context: Option<WhoAmI>,
-    /// The access in `wanted` or `saved` was not stated by the user for this company, so look it up again.
-    recheck_access: bool,
+    /// Look the scope up even if nothing seems to be missing.
+    ask_whoami: bool,
 }
 
 impl Refresh<'_> {
     async fn run(self, expected: &Snapshot, saved_origin: Option<String>) -> Result<Value> {
         let server = remote_bridge::server_url(self.server)?;
-        let scope = match &self.saved {
+        let mut scope = match &self.saved {
             Some(saved) => self.wanted.clone().inherit(saved),
             None => self.wanted.clone(),
         };
+        scope.settle_cap(&self.wanted, self.saved.as_ref());
         scope.cookie(self.role)?;
         let (manifest, used_origin) =
             fetch_manifest(&server, self.role, &scope, saved_origin.as_deref()).await?;
@@ -294,13 +298,13 @@ impl Refresh<'_> {
         };
         let mut warning = None;
         if authenticated
-            && (self.recheck_access
+            && (self.ask_whoami
                 || session.available_context.is_some()
                 || session.scope != self.wanted
                 || session.scope_incomplete())
         {
             warning = session
-                .complete_scope(self.wanted, self.recheck_access, self.saved.as_ref())
+                .complete_scope(&self.wanted, self.saved.as_ref())
                 .await?;
         }
         session.save(Some(expected))?;
@@ -456,8 +460,7 @@ impl Session {
     /// still granted. Returns a warning and changes nothing if whoami is unavailable.
     async fn complete_scope(
         &mut self,
-        mut wanted: Scope,
-        recheck_access: bool,
+        wanted: &Scope,
         kept: Option<&Scope>,
     ) -> Result<Option<String>> {
         let origin = self.token_origin.as_deref();
@@ -466,19 +469,9 @@ impl Session {
             Err(Error::Local(reason)) if whoami_unavailable(&reason) => return Ok(Some(reason)),
             Err(error) => return Err(error),
         };
-        if recheck_access {
-            wanted.demand_access = None;
-            wanted.supplier_access = None;
-        }
         let role = who.choose_role(Some(self.role))?;
-        let mut scope = who.resolve(role, &wanted, kept)?;
-        // A narrower access chosen earlier holds while its company does.
-        if !recheck_access
-            && self.scope.access().is_some()
-            && scope.cookie(role)? == self.scope.cookie(role)?
-        {
-            scope = who.resolve(role, &self.scope, None)?;
-        }
+        let mut scope = who.resolve(role, wanted, kept)?;
+        scope.settle_cap(wanted, kept);
         self.available_context = Some(who.choices());
         // The gateway lists actions per scope, so a newly selected scope needs its own manifest.
         if scope.cookie(self.role)? != self.scope.cookie(self.role)?
@@ -488,13 +481,6 @@ impl Session {
         }
         self.scope = scope;
         Ok(None)
-    }
-
-    /// True if the session's access came from whoami rather than from a narrower user choice.
-    fn access_is_derived(&self) -> bool {
-        self.available_context
-            .as_ref()
-            .is_some_and(|who| who.granted_access(self.role, &self.scope) == self.scope.access())
     }
 
     fn check_scope(&self, action: &Value) -> Result<()> {
@@ -602,14 +588,20 @@ impl Session {
         let result = remote_bridge::call(self, "gearup.run_action", params).await?;
         let mut scope = self.scope.clone();
         match action["id"].as_str() {
-            // The old access belonged to the old company, so it never carries over.
+            // The old access and its cap belong to the old company, so they never carry over.
             Some("demand.company.switch") => {
-                scope.company = Some(field(&result, "id")?.into());
-                scope.demand_access = None;
+                let id = field(&result, "id")?;
+                if scope.company.as_deref() != Some(id) {
+                    scope = scope.without_access();
+                }
+                scope.company = Some(id.into());
             }
             Some("supplier.company.switch") => {
-                scope.supplier = Some(field(&result, "id")?.into());
-                scope.supplier_access = None;
+                let id = field(&result, "id")?;
+                if scope.supplier.as_deref() != Some(id) {
+                    scope = scope.without_access();
+                }
+                scope.supplier = Some(id.into());
             }
             Some("supporter.lane.switch") => {
                 let (lane, id) = field(&result, "id")?
@@ -621,10 +613,11 @@ impl Session {
             _ => return Ok(result),
         }
         // Until whoami answers, use what is already known about the new company.
-        if let Some(access) = self
-            .available_context
-            .as_ref()
-            .and_then(|who| who.granted_access(self.role, &scope))
+        if scope.access().is_none()
+            && let Some(access) = self
+                .available_context
+                .as_ref()
+                .and_then(|who| who.granted_access(self.role, &scope))
         {
             match self.role {
                 Role::Demand => scope.demand_access = Some(access.into()),
@@ -634,10 +627,10 @@ impl Session {
         let refresh = Refresh {
             server: &self.server,
             role: self.role,
-            wanted: scope,
-            saved: None,
+            wanted: scope.without_access(),
+            saved: Some(scope),
             context: self.available_context.clone(),
-            recheck_access: true,
+            ask_whoami: true,
         };
         refresh.run(snapshot, self.token_origin.clone()).await?;
         Ok(result)
@@ -701,10 +694,10 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
             let refresh = Refresh {
                 server: &session.server,
                 role: session.role,
-                wanted: session.scope.clone(),
-                saved: None,
+                wanted: session.scope.without_access(),
+                saved: Some(session.scope.clone()),
                 context: session.available_context.clone(),
-                recheck_access: session.access_is_derived(),
+                ask_whoami: false,
             };
             refresh.run(&snapshot, session.token_origin.clone()).await
         }

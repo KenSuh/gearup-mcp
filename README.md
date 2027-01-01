@@ -42,6 +42,7 @@ cargo run --locked -p gearup-mcp-cli -- mcp --transport http --bind 127.0.0.1:0
 - `mcp --role <role>` pins the server: every other role fails with `CROSS_ROLE_FORBIDDEN`. Without `--role`, the server follows the current session, and agents can use `gearup.whoami` and `gearup.switch_context`.
 - If there is no session yet, an MCP server without `--role` signs in on first use from `GEARUP_SERVER`, `GEARUP_TOKEN` and `GEARUP_TOKEN_ORIGIN`.
 - Company owners and delegates, supplier owners and staff, and supporter lanes are checked locally before a call. The gateway remains the authority.
+- `sync --demand-access delegate` or `--supplier-access staff` caps the access on that company. The cap holds across `sync` and `switch`, whatever the gateway grants, until you ask for `owner` or select another company or role.
 
 ## Security & License Guarantees
 
