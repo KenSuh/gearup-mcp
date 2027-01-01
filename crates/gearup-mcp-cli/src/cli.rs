@@ -1,5 +1,5 @@
 use crate::{
-    Result, failure,
+    Result, action_files, doctor, failure,
     local_engines::TOOLS,
     mcp_server,
     oauth::{self, LoginOptions},
@@ -43,6 +43,16 @@ fn command() -> Command {
                 .help("Compact JSON on stdout"),
         )
         .subcommand(Command::new("status").about("Show active scope, manifest digest and local engines"))
+        .subcommand(
+            Command::new("doctor")
+                .about("Check the login, environment, session, server and local engines. Changes nothing")
+                .arg(option("server").help("Uses the synced server if omitted"))
+                .arg(
+                    option("offline")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip the check that connects to the server"),
+                ),
+        )
         .subcommand(
             Command::new("login")
                 .about("Sign in with the browser, store the tokens and sync the account")
@@ -96,7 +106,13 @@ fn command() -> Command {
                         .arg(
                             option("confirm-token")
                                 .help("Explicit approval for an irreversible action"),
-                        ),
+                        )
+                        .arg(option("attach").action(ArgAction::Append).value_name("DOT.PATH=FILE").help(
+                            "Put a local file of up to 6 MiB into the input. Can be repeated. Relative to GEARUP_FILE_ROOT if that is set",
+                        ))
+                        .arg(option("out").value_name("FILE").help(
+                            "Verify the file in the answer and save it here. Relative to GEARUP_FILE_ROOT if that is set",
+                        )),
                 ),
         )
         .subcommand(
@@ -163,6 +179,13 @@ fn command() -> Command {
         if op != "inspect" {
             cmd = cmd.arg(option("base-revision").help("Revision that this starts from"));
         }
+        if op == "open" {
+            cmd = cmd.arg(
+                option("open")
+                    .action(ArgAction::SetTrue)
+                    .help("Open the editor in the default browser"),
+            );
+        }
         if op == "patch" {
             cmd = cmd.args([
                 option("etag").conflicts_with("base-revision"),
@@ -218,6 +241,9 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
     if name == "status" {
         return execute("gearup.status", json!({}), Caller::Cli).await;
     }
+    if name == "doctor" {
+        return doctor::run(arg(m, "server"), m.get_flag("offline")).await;
+    }
     if name == "login" {
         let options = LoginOptions {
             role: m.get_one::<Role>("role").copied(),
@@ -258,7 +284,13 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
         ("actions", "run") => {
             let token = arg(args, "confirm-token");
             data = json!({"actionId":arg(args,"action-id"),"input":data,"confirmToken":token,"userApproved":token.is_some()});
-            "gearup.run_action".to_owned()
+            let attachments: Vec<String> = args
+                .get_many("attach")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            return action_files::run(data, &attachments, arg(args, "out")).await;
         }
         ("taxonomy", _) => {
             data = json!({"kind":arg(args,"kind")});
@@ -298,6 +330,12 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
             format!("{name}.{}", op.replace('-', "_"))
         }
     };
+    if tool == "editor.open" && args.get_flag("open") {
+        // Read first: the answer has to fit the server that the request went to.
+        let session = Snapshot::read()?.session(None)?.ok_or("SYNC_REQUIRED")?;
+        let editor = execute(&tool, data, Caller::Cli).await?;
+        return remote_app::open_editor_page(&session.server, editor).await;
+    }
     execute(&tool, data, Caller::Cli).await
 }
 
@@ -326,7 +364,8 @@ fn usage_error(err: clap::Error) -> Value {
 }
 
 fn output(value: &Value, compact: bool) -> io::Result<()> {
-    if value["ok"] == false {
+    // A report is what the command was asked for, so it goes to stdout even if a check failed.
+    if value["ok"] == false && value["error"] != "DOCTOR_CHECK_FAILED" {
         if !compact {
             return writeln!(io::stderr().lock(), "{value:#}");
         }

@@ -147,7 +147,7 @@ pub fn scoped_output_dir(path: &str, mcp: bool) -> Result<PathBuf> {
     output_beneath(&file_root()?, &parts)
 }
 
-fn file_root() -> Result<PathBuf> {
+pub(crate) fn file_root() -> Result<PathBuf> {
     let root = std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?;
     fs::canonicalize(root).map_err(|_| "INVALID_FILE_ROOT".into())
 }

@@ -262,6 +262,16 @@ impl WhoAmI {
         }
     }
 
+    /// The roles that the account holds.
+    pub(crate) fn roles(&self) -> impl Iterator<Item = Role> {
+        self.roles.iter().map(RoleEntry::role)
+    }
+
+    /// Whether the identity of the account is verified. None if the gateway does not say.
+    pub(crate) fn kcp_verified(&self) -> Option<bool> {
+        self.kcp_verified
+    }
+
     fn entry(&self, role: Role) -> Option<&RoleEntry> {
         self.roles.iter().find(|entry| entry.role() == role)
     }

@@ -45,7 +45,7 @@ pub(crate) fn now() -> u64 {
 }
 
 /// GEARUP_CREDENTIALS_FILE, or `credentials.json` beside the session file.
-fn path() -> std::result::Result<PathBuf, &'static str> {
+pub(crate) fn path() -> std::result::Result<PathBuf, &'static str> {
     let session = session::path();
     let path = match env::var_os("GEARUP_CREDENTIALS_FILE").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),

@@ -448,7 +448,7 @@ impl Snapshot {
 
     /// The session in the file, whichever sign-in it belongs to. Only the pin of GEARUP_TOKEN and
     /// the access cap may be taken from it directly.
-    fn any_session(&self) -> Result<Option<Session>> {
+    pub(crate) fn any_session(&self) -> Result<Option<Session>> {
         if self.file == SessionFile::Missing || self.pin().is_some() {
             return Ok(None);
         }

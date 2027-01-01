@@ -1,6 +1,6 @@
 use crate::{
     contract::Result,
-    detect_placement_collisions,
+    detect_placement_collisions, raster_size,
     render::{rasterize, KOREAN_FONTS},
     render_overlay_svg, validate_geometry, validate_placements_in_boundary, vectorize_raster,
     FloorPlanError::{Invalid, Limit},
@@ -39,9 +39,9 @@ enum Request {
     VectorizeRaster {
         bytes_base64: String,
         #[serde(rename = "widthMm")]
-        width_mm: f64,
+        width_mm: Option<f64>,
         #[serde(rename = "depthMm")]
-        depth_mm: f64,
+        depth_mm: Option<f64>,
     },
     RenderOverlaySvg(RenderRequest),
     RenderOverlayPng(RenderRequest),
@@ -123,7 +123,16 @@ fn dispatch(input: &str) -> Result<Value> {
             let data = STANDARD
                 .decode(bytes_base64)
                 .map_err(|_| Invalid("base64"))?;
-            Ok(json!({"svg":vectorize_raster(&data,width_mm,depth_mm)?}))
+            // An image does not tell how large the room is, so without that size it stays in pixels.
+            let (width, depth, unit) = match (width_mm, depth_mm) {
+                (Some(width), Some(depth)) => (width, depth, "mm"),
+                (None, None) => {
+                    let (width, height) = raster_size(&data)?;
+                    (width.into(), height.into(), "px")
+                }
+                _ => return Err(Invalid("widthMm and depthMm must be given together")),
+            };
+            Ok(json!({"svg":vectorize_raster(&data, width, depth)?,"unit":unit}))
         }
         Request::RenderOverlaySvg(q) | Request::RenderOverlayPng(q) => {
             let plan = validate_geometry(&q.geometry)?;

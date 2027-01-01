@@ -43,6 +43,13 @@ cargo run --locked -p gearup-mcp-cli -- mcp
 # Start authenticated loopback Streamable HTTP MCP server
 cargo run --locked -p gearup-mcp-cli -- mcp --transport http --bind 127.0.0.1:0
 
+# Check the login, environment, session, server and local engines
+cargo run --locked -p gearup-mcp-cli -- doctor
+
+# Attach a local file to an action, or save the file that an action answers with
+cargo run --locked -p gearup-mcp-cli -- actions run <action-id> --input-json '{}' --attach file=./scan.pdf
+cargo run --locked -p gearup-mcp-cli -- actions run <action-id> --input-json '{}' --out ./quote.pdf
+
 # Delete the stored login and session from this computer
 cargo run --locked -p gearup-mcp-cli -- logout
 ```
@@ -82,6 +89,23 @@ cargo run --locked -p gearup-mcp-cli -- logout
 - The token goes only to the gateway. The redirect to the storage host is followed by a separate client without a token or cookies, up to 256 MiB. Every address has to use HTTPS and must not be `localhost`, an IP address that is not public, or a name that resolves to one. This client connects directly and ignores proxy variables, because a proxy would resolve the name again. Only a server on loopback may use those addresses, also over HTTP.
 - The file appears under its final name only after its SHA-256 matches. Otherwise the download is deleted and the command fails with `REMOTE_SHA256_MISMATCH`. The CLI does not check the Authenticode signature; Windows shows the publisher when you start the installer.
 - MCP downloads stay beneath `GEARUP_FILE_ROOT` (default folder `gearup-remote`). The folder is named relative to it, and no part of it may be a symbolic link. No command starts the installer. Only `remote launch --open` opens the launch page in a browser, and MCP tools cannot do that.
+
+## Diagnosis
+
+- `doctor` runs six checks: `credentials`, `token`, `file_root`, `session`, `remote` and `engines`. Each has a `status` (`pass`, `warn`, `fail` or `skipped`), a `summary`, a `remediation` and `details`. The report always goes to stdout. The exit code is `1` only if a check failed.
+- It changes nothing and prints no token. An ended access token is reported and not renewed. `--offline` skips `remote`, the only check that connects.
+
+## Files of Actions
+
+- `--out <file>` saves the file in an answer after its size and SHA-256 match, and prints only its description. Otherwise nothing is written and a file that is already there stays. The output must be a new name or a regular file in a folder that exists, never a link. This is checked before the action runs.
+- `--attach <dot.path>=<file>` puts a local file of up to 6 MiB into the input and can be repeated. A number in the path is a place in a list. The type comes from the first bytes of the file. `byteSize` and `sha256` are left out where the schema of the action does not allow them.
+- With `GEARUP_FILE_ROOT` set, both are relative to it, and no part of the path may be a symbolic link.
+- `editor open --open` opens the editor in a browser if its address is on the very origin of the server. MCP tools cannot do that.
+
+## MCP Resources and Prompts
+
+- `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get` go to the gateway with the login, role and scope of the session. Without a session they fail with `SYNC_REQUIRED`. If the gateway does not know a list method yet, the list is empty.
+- `floorplan.vectorize` takes `widthMm` and `depthMm` together, or neither for a drawing in pixels.
 
 ## Local Actions, Paths and Exit Codes
 

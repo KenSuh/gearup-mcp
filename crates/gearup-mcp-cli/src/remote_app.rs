@@ -386,9 +386,22 @@ const LAUNCHER: &str = if cfg!(target_os = "macos") {
     "xdg-open"
 };
 
-/// Opens the sign-in page of `gearup login`. Its query needs & and %, so on Windows it goes to a
-/// program that does not interpret them.
-pub(crate) async fn open_sign_in_page(url: &Url) -> Result<()> {
+/// Opens the editor in the answer to `editor.open`, if it is on the very origin of `server`. Only
+/// `gearup editor open --open` calls this. MCP tools have no way to reach it.
+pub(crate) async fn open_editor_page(server: &str, mut editor: Value) -> Result<Value> {
+    let address = editor["sessionUrl"].as_str().ok_or("INVALID_URL")?;
+    let page = remote_bridge::url(address)?;
+    if page.origin().ascii_serialization() != remote_bridge::origin_of(server)? {
+        return Err("EDITOR_ORIGIN_MISMATCH".into());
+    }
+    open_page_with_query(&page).await?;
+    editor["opened"] = json!(true);
+    Ok(editor)
+}
+
+/// Opens the sign-in page of `gearup login` or an editor. Their query needs & and %, so on Windows
+/// it goes to a program that does not interpret them.
+pub(crate) async fn open_page_with_query(url: &Url) -> Result<()> {
     if cfg!(target_os = "windows") {
         start_browser("rundll32", &["url.dll,FileProtocolHandler"], url.as_str()).await
     } else {

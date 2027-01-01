@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod action_files;
 pub mod cli;
 mod credentials;
+mod doctor;
 pub mod local_engines;
 pub mod mcp_server;
 mod oauth;
@@ -110,6 +112,23 @@ pub fn failure(error: impl Into<Error>) -> Value {
         Error::Local(reason) => reason,
     };
     let detail = match reason.as_str() {
+        "SYNC_REQUIRED" => {
+            "Nothing is synced for this login. Run 'gearup login --server <url>' or 'gearup sync --server <url>'"
+        }
+        "OUTPUT_PATH_REFUSED" => "The output is a link, a folder or a device. Name a regular file",
+        "OUTPUT_DIRECTORY_MISSING" => "The folder of the output file does not exist",
+        "FILE_SIZE_MISMATCH" | "FILE_SHA256_MISMATCH" => {
+            "The file does not match its announced size or SHA-256. Nothing was saved"
+        }
+        "INVALID_ATTACHMENT" => "Write --attach as <dot.path>=<local-file>",
+        "ATTACHMENT_REFUSED" => {
+            "The attachment is a link, a folder or a device. Name a regular file"
+        }
+        "ATTACHMENT_TOO_LARGE" => "An attachment may have at most 6 MiB",
+        "ATTACHMENT_CONFLICT" => "The input already has a value at the path of the attachment",
+        "EDITOR_ORIGIN_MISMATCH" => {
+            "The server named an editor address on a different origin. Nothing was opened"
+        }
         "OWNER_REQUIRED" => {
             "This needs the company's owner. Switch to a company you own, or sync a supplier with --supplier-access owner"
         }

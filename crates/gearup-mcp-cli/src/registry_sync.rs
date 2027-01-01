@@ -365,7 +365,11 @@ pub async fn switch_context(target: SwitchTarget) -> Result<Value> {
     switch(target, None, &Snapshot::read()?).await
 }
 
-fn default_server(session: Option<&Session>, snapshot: &Snapshot) -> Result<Option<String>> {
+/// The server of the session, else GEARUP_SERVER, else the one of the stored login.
+pub(crate) fn default_server(
+    session: Option<&Session>,
+    snapshot: &Snapshot,
+) -> Result<Option<String>> {
     if let Some(session) = session {
         return Ok(Some(session.server.clone()));
     }
@@ -673,6 +677,24 @@ impl Session {
         refresh.run(&mut gateway, snapshot).await?;
         Ok(result)
     }
+}
+
+/// The input schema of an action in the current session.
+pub(crate) fn input_schema(id: &str) -> Result<Value> {
+    let session = Snapshot::read()?.session(None)?.ok_or("SYNC_REQUIRED")?;
+    Ok(session.find(id)?["inputSchema"].clone())
+}
+
+/// Forwards an MCP request that is not about a tool to the gateway of the current session. It signs
+/// in on first use under the same rule as a tool call.
+pub(crate) async fn forward(method: &str, params: Value, pinned: Option<Role>) -> Result<Value> {
+    let mut snapshot = Snapshot::read()?;
+    if pinned.is_none() && snapshot.is_empty() {
+        snapshot = bootstrap(&snapshot).await?;
+    }
+    let session = snapshot.session(pinned)?.ok_or("SYNC_REQUIRED")?;
+    let mut gateway = snapshot.gateway(&session.server)?;
+    remote_bridge::rpc(&mut gateway, &session, method, params).await
 }
 
 pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Value> {

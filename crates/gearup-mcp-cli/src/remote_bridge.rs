@@ -168,7 +168,7 @@ pub(crate) fn client() -> Result<&'static Client> {
     Ok(CLIENT.get_or_init(|| client))
 }
 
-fn configured_origin() -> Result<Option<String>> {
+pub(crate) fn configured_origin() -> Result<Option<String>> {
     match env::var("GEARUP_TOKEN_ORIGIN") {
         Ok(value) => {
             let parsed = url(&value)?;
@@ -253,6 +253,18 @@ impl Gateway {
     /// Whether there is a token for this server, from the environment or from a login.
     pub(crate) fn is_authenticated(&self) -> bool {
         !matches!(self.auth, Auth::Anonymous)
+    }
+
+    /// Keeps the access token as it is, so a request never writes a renewed login to the disk.
+    pub(crate) fn without_renewal(self) -> Self {
+        let auth = match self.auth {
+            Auth::Login(login) => Auth::Pinned {
+                token: login.access_token,
+                origin: login.origin,
+            },
+            other => other,
+        };
+        Self { auth, ..self }
     }
 
     /// Builds a request. The token is added when it is sent.
@@ -489,11 +501,12 @@ async fn follow_release(
     Err("TOO_MANY_REDIRECTS".into())
 }
 
-pub(crate) async fn call(
+/// Sends one JSON-RPC request to the MCP endpoint of the session's role and returns its `result`.
+pub(crate) async fn rpc(
     gateway: &mut Gateway,
     session: &Session,
-    name: &str,
-    args: Value,
+    method: &str,
+    params: Value,
 ) -> Result<Value> {
     let request = gateway
         .role_request(session.role, &session.scope, "", true)?
@@ -501,8 +514,7 @@ pub(crate) async fn call(
         .header("mcp-protocol-version", "2025-03-26")
         .timeout(Duration::from_secs(60))
         .json(&json!({
-            "jsonrpc":"2.0", "id":1, "method":"tools/call",
-            "params":{"name":name,"arguments":args}
+            "jsonrpc":"2.0", "id":1, "method":method, "params":params
         }));
     let response = send(request, &mut gateway.auth).await?;
     let mut rpc: Value = if is_sse(&response) {
@@ -519,7 +531,17 @@ pub(crate) async fn call(
     if rpc.get("error").is_some() {
         return Err(rpc_error(&mut rpc).unwrap_or_else(|| "INVALID_RPC".into()));
     }
-    let result = rpc.get_mut("result").ok_or("INVALID_RPC")?;
+    Ok(rpc.get_mut("result").ok_or("INVALID_RPC")?.take())
+}
+
+pub(crate) async fn call(
+    gateway: &mut Gateway,
+    session: &Session,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    let params = json!({"name":name,"arguments":args});
+    let mut result = rpc(gateway, session, "tools/call", params).await?;
     if result["isError"] == true {
         return Err("GATEWAY_TOOL_FAILED".into());
     }
@@ -531,7 +553,7 @@ pub(crate) async fn call(
     {
         return Ok(value);
     }
-    Ok(result.take())
+    Ok(result)
 }
 
 fn is_sse(response: &Response) -> bool {

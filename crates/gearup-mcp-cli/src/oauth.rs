@@ -358,7 +358,7 @@ async fn authorize(server: &str, open_browser: bool, wait: Duration) -> Result<S
     eprintln!("브라우저에서 GearUp에 로그인하세요 / Sign in to GearUp in your browser:");
     eprintln!("{sign_in_page}");
     let result = async {
-        if open_browser && remote_app::open_sign_in_page(&sign_in_page).await.is_err() {
+        if open_browser && remote_app::open_page_with_query(&sign_in_page).await.is_err() {
             eprintln!("브라우저를 열지 못했습니다. 위 주소를 직접 여세요 / Open the address above yourself.");
         }
         let arrival = timeout(wait, arrivals.recv())
