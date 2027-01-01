@@ -70,13 +70,14 @@ pub struct Scope {
 
 impl Scope {
     /// Settles the access cap of this newly chosen scope and applies it. An access named in
-    /// `wanted` decides. Otherwise the cap in `saved` holds unless another company was chosen.
+    /// `wanted` decides. Otherwise the cap in `saved` holds on the company it was saved for. A cap
+    /// saved without a company belongs to none.
     pub(crate) fn settle_cap(&mut self, wanted: &Self, saved: Option<&Self>) {
-        fn same(a: &Option<String>, b: &Option<String>) -> bool {
-            a.is_none() || b.is_none() || a == b
+        fn selected(scope: &Scope) -> Option<&str> {
+            scope.company.as_deref().or(scope.supplier.as_deref())
         }
         let held = saved
-            .filter(|s| same(&s.company, &self.company) && same(&s.supplier, &self.supplier))
+            .filter(|s| selected(s).is_some() && selected(s) == selected(self))
             .and_then(|s| s.access_cap.as_deref());
         let cap = wanted.access().or(held).map(str::to_owned);
         self.access_cap = None;
@@ -276,10 +277,10 @@ impl Snapshot {
         Ok(Some(session))
     }
 
-    /// The saved scope, if it belongs to this server and role.
-    pub(crate) fn saved_scope(&self, server: &str, role: Role) -> Option<Scope> {
+    /// The saved session, if it is usable and belongs to this server and role.
+    pub(crate) fn saved_for(&self, server: &str, role: Role) -> Option<Session> {
         let session = self.session(None).ok().flatten()?;
-        (session.server == server && session.role == role).then_some(session.scope)
+        (session.server == server && session.role == role).then_some(session)
     }
 
     pub(crate) fn saved_origin(&self) -> Option<String> {
@@ -329,8 +330,17 @@ impl Session {
             }
         } else {
             // File imports perform no network I/O. Serialize them and inherit
-            // only the validated binding current at the time of the write.
+            // only the validated binding and selection current at the time of the write.
             self.token_origin = current.saved_origin();
+            let saved = current.saved_for(&self.server, self.role);
+            let wanted = self.scope.clone();
+            if let Some(saved) = &saved {
+                self.scope = wanted.clone().inherit(&saved.scope);
+            }
+            self.scope
+                .settle_cap(&wanted, saved.as_ref().map(|s| &s.scope));
+            // The cached grants tell an access the gateway lowered from a cap the user set.
+            self.available_context = saved.and_then(|s| s.available_context);
             crate::remote_bridge::credentials(&self.server, self.token_origin.as_deref())?;
         }
         let mut tmp = NamedTempFile::new_in(dir).map_err(|_| "SESSION_CREATE_FAILED")?;

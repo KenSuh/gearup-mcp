@@ -184,13 +184,11 @@ pub async fn sync(
             None => manifest_role(&bytes)?,
         };
         scope.cookie(role)?;
-        let snapshot = Snapshot::read()?;
-        let mut kept = scope.clone();
-        kept.settle_cap(&scope, snapshot.saved_scope(&server, role).as_ref());
+        // Saving fills what the caller left out from the session it replaces.
         let mut session = Session {
             server,
             role,
-            scope: kept,
+            scope,
             token_origin: None,
             manifest: Manifest::parse(&bytes, role, true)?,
             available_context: None,
@@ -205,11 +203,7 @@ pub async fn sync(
     };
     let server = remote_bridge::server_url(server)?;
     scope.cookie(role)?;
-    let saved = snapshot
-        .session(None)
-        .ok()
-        .flatten()
-        .filter(|s| s.server == server && s.role == role);
+    let saved = snapshot.saved_for(&server, role);
     let refresh = Refresh {
         server: &server,
         role,
@@ -235,7 +229,8 @@ async fn connect(
     let role = who.choose_role(role)?;
     let current = current.filter(|s| s.role == role).map(|s| &s.scope);
     let mut scope = who.resolve(role, wanted, current)?;
-    scope.settle_cap(wanted, expected.saved_scope(&server, role).as_ref());
+    let saved = expected.saved_for(&server, role);
+    scope.settle_cap(wanted, saved.as_ref().map(|s| &s.scope));
     let (manifest, used_origin) =
         fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
     let mut session = Session {

@@ -1277,6 +1277,65 @@ fn a_user_access_cap_holds_until_the_user_lifts_it() {
         cli.sync(&[&sync[..], &[scope_flag, other]].concat(), 0);
         check("owner", "other company by sync");
 
+        // A manifest import keeps the selection with its cap. Another company starts without it.
+        let import = ["--manifest-file", "m.json"];
+        let import_role = [&sync[..], &import].concat();
+        for import in [&import[..], &import_role] {
+            cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+            cli.sync(import, 0);
+            check(narrow, "import without a company");
+            assert_eq!(cli.saved()["scope"][&scope_flag[2..]], own);
+            cli.run(&["switch", scope_flag, other], 0);
+            check("owner", "other company after an import");
+            assert!(cli.saved()["scope"]["accessCap"].is_null());
+
+            cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+            cli.sync(&[import, &[scope_flag, other]].concat(), 0);
+            let scope = &cli.saved()["scope"];
+            assert_eq!(scope[&scope_flag[2..]], other);
+            assert!(scope["accessCap"].is_null() && scope[access_key].is_null());
+
+            // An access that only the gateway lowered does not become a cap by importing.
+            *grant.lock().unwrap() = Some(narrow);
+            cli.sync(&[&select[..], &[access_flag, "owner"]].concat(), 0);
+            cli.sync(import, 0);
+            check(narrow, "import under a lower grant");
+            *grant.lock().unwrap() = Some("owner");
+            refresh("sync with a role");
+            check("owner", "grant raised after an import");
+
+            // A cap saved without a company belongs to none, so no company picks it up.
+            for by_action in [false, true] {
+                fs::remove_file(cli.session_path()).unwrap();
+                cli.sync(&[import, &[access_flag, narrow]].concat(), 0);
+                if by_action {
+                    cli.action(&switch_action, json!({"id":other}), 0);
+                } else {
+                    cli.run(&["switch", scope_flag, other], 0);
+                }
+                check("owner", "other company after a cap without a company");
+                assert!(cli.saved()["scope"]["accessCap"].is_null());
+            }
+        }
+
+        // The switch action to the company that is already active keeps the cap, also after an
+        // import and without whoami.
+        for imported in [false, true] {
+            for access in [Some("owner"), None] {
+                *grant.lock().unwrap() = Some("owner");
+                cli.sync(&[&select[..], &[access_flag, narrow]].concat(), 0);
+                if imported {
+                    cli.sync(&import, 0);
+                }
+                *grant.lock().unwrap() = access;
+                refresh("switch action");
+                check(narrow, "switch action to the same company");
+                assert_eq!(cli.saved()["scope"]["accessCap"], narrow);
+            }
+        }
+        *grant.lock().unwrap() = Some("owner");
+        cli.sync(&[&select[..], &[access_flag, "owner"]].concat(), 0);
+
         // Sessions saved before the cap had its own field still show it: less than was granted.
         cli.sync(&select, 0);
         let mut old = cli.saved();
