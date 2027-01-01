@@ -204,6 +204,7 @@ pub async fn sync(
         server,
         role,
         scope,
+        saved: snapshot.session(None).ok().flatten(),
         context: None,
         recheck_access: false,
     };
@@ -249,11 +250,14 @@ async fn fetch_manifest(
 }
 
 /// A sync whose role is already known. The manifest comes first, so gateways without whoami keep
-/// working. Whoami then only fills in what the caller left out.
+/// working. Whoami then only fills in what the caller left out. If it answers that the scope is not
+/// usable or not decided, the sync fails and the session file stays as it was.
 struct Refresh<'a> {
     server: &'a str,
     role: Role,
     scope: Scope,
+    /// The session this sync replaces. Its selection is kept where `scope` names none.
+    saved: Option<Session>,
     context: Option<WhoAmI>,
     /// The access in `scope` was not stated by the user for this company, so look it up again.
     recheck_access: bool,
@@ -266,6 +270,15 @@ impl Refresh<'_> {
         let (manifest, used_origin) =
             fetch_manifest(&server, self.role, &self.scope, saved_origin.as_deref()).await?;
         let authenticated = used_origin.is_some();
+        let kept = self
+            .saved
+            .filter(|s| s.server == server && s.role == self.role)
+            .map(|s| s.scope);
+        let keeps_selection = self.scope.cookie(self.role)?.is_none()
+            && match &kept {
+                Some(scope) => scope.cookie(self.role)?.is_some(),
+                None => false,
+            };
         let mut session = Session {
             server,
             token_origin: used_origin.or(saved_origin),
@@ -278,15 +291,17 @@ impl Refresh<'_> {
         if authenticated
             && (self.recheck_access
                 || session.available_context.is_some()
+                || keeps_selection
                 || session.scope_incomplete())
-            && let Err(error) = session.complete_scope(self.recheck_access).await
         {
-            warning = Some(failure(error)["error"].take());
+            warning = session
+                .complete_scope(self.recheck_access, kept.as_ref())
+                .await?;
         }
         session.save(Some(expected))?;
         let mut status = session::status(Some(&session), None);
         if let Some(warning) = warning {
-            status["whoamiWarning"] = warning;
+            status["whoamiWarning"] = json!(warning);
         }
         Ok(status)
     }
@@ -340,6 +355,11 @@ fn known_server(session: Option<&Session>) -> Result<String> {
     }
 }
 
+/// Whether whoami gave no answer at all: the gateway was not reached or has no such route.
+fn whoami_unavailable(reason: &str) -> bool {
+    matches!(reason, "NETWORK_ERROR" | "HTTP_404")
+}
+
 /// Lists the account's roles and scopes. Falls back to the list cached with the session when the
 /// gateway cannot be reached or has no whoami route.
 async fn describe_account(
@@ -352,12 +372,10 @@ async fn describe_account(
     let cached = session.and_then(|s| s.available_context.as_ref());
     let (mut value, source, warning) = match remote_bridge::whoami(&server, saved_origin).await {
         Ok((who, _)) => (json!(who), "gateway", None),
-        Err(Error::Local(reason)) if matches!(reason.as_str(), "NETWORK_ERROR" | "HTTP_404") => {
-            match cached {
-                Some(who) => (json!(who), "session", Some(reason)),
-                None => return Err(Error::Local(reason)),
-            }
-        }
+        Err(Error::Local(reason)) if whoami_unavailable(&reason) => match cached {
+            Some(who) => (json!(who), "session", Some(reason)),
+            None => return Err(Error::Local(reason)),
+        },
         Err(error) => return Err(error),
     };
     value["ok"] = json!(true);
@@ -429,26 +447,26 @@ impl Session {
             }
     }
 
-    /// Fills the missing parts of the scope from whoami. On an error the scope stays usable.
-    async fn complete_scope(&mut self, recheck_access: bool) -> Result<()> {
+    /// Fills the missing parts of the scope from whoami, preferring the `kept` selection while it
+    /// is still granted. Returns a warning and changes nothing if whoami is unavailable.
+    async fn complete_scope(
+        &mut self,
+        recheck_access: bool,
+        kept: Option<&Scope>,
+    ) -> Result<Option<String>> {
         let origin = self.token_origin.as_deref();
-        let (who, _) = remote_bridge::whoami(&self.server, origin).await?;
+        let who = match remote_bridge::whoami(&self.server, origin).await {
+            Ok((who, _)) => who,
+            Err(Error::Local(reason)) if whoami_unavailable(&reason) => return Ok(Some(reason)),
+            Err(error) => return Err(error),
+        };
         let mut wanted = self.scope.clone();
         if recheck_access {
             wanted.demand_access = None;
             wanted.supplier_access = None;
         }
-        let resolved = who
-            .choose_role(Some(self.role))
-            .and_then(|role| who.resolve(role, &wanted, None));
+        let scope = who.resolve(who.choose_role(Some(self.role))?, &wanted, kept)?;
         self.available_context = Some(who.choices());
-        let scope = match resolved {
-            Ok(scope) => scope,
-            Err(error) => {
-                self.scope = wanted;
-                return Err(error);
-            }
-        };
         // The gateway lists actions per scope, so a newly selected scope needs its own manifest.
         if scope.cookie(self.role)? != self.scope.cookie(self.role)?
             || scope.delegated_workspace != self.scope.delegated_workspace
@@ -456,7 +474,7 @@ impl Session {
             (self.manifest, _) = fetch_manifest(&self.server, self.role, &scope, origin).await?;
         }
         self.scope = scope;
-        Ok(())
+        Ok(None)
     }
 
     /// True if the session's access came from whoami rather than from a narrower user choice.
@@ -576,8 +594,15 @@ impl Session {
         let result = remote_bridge::call(self, "gearup.run_action", params).await?;
         let mut scope = self.scope.clone();
         match action["id"].as_str() {
-            Some("demand.company.switch") => scope.company = Some(field(&result, "id")?.into()),
-            Some("supplier.company.switch") => scope.supplier = Some(field(&result, "id")?.into()),
+            // The old access belonged to the old company, so it never carries over.
+            Some("demand.company.switch") => {
+                scope.company = Some(field(&result, "id")?.into());
+                scope.demand_access = None;
+            }
+            Some("supplier.company.switch") => {
+                scope.supplier = Some(field(&result, "id")?.into());
+                scope.supplier_access = None;
+            }
             Some("supporter.lane.switch") => {
                 let (lane, id) = field(&result, "id")?
                     .split_once(':')
@@ -587,7 +612,7 @@ impl Session {
             }
             _ => return Ok(result),
         }
-        // The old access belonged to the old company. Prefer what is known about the new one.
+        // Until whoami answers, use what is already known about the new company.
         if let Some(access) = self
             .available_context
             .as_ref()
@@ -602,6 +627,7 @@ impl Session {
             server: &self.server,
             role: self.role,
             scope,
+            saved: None,
             context: self.available_context.clone(),
             recheck_access: true,
         };
@@ -668,6 +694,7 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
                 server: &session.server,
                 role: session.role,
                 scope: session.scope.clone(),
+                saved: None,
                 context: session.available_context.clone(),
                 recheck_access: session.access_is_derived(),
             };

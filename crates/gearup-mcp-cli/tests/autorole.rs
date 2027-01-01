@@ -524,6 +524,136 @@ fn company_switch_actions_refresh_access() {
 }
 
 #[test]
+fn company_switch_drops_the_old_access_when_whoami_is_missing() {
+    let gateway = Gateway::new(|request| {
+        if request.is(WHOAMI) {
+            return (404, String::new());
+        }
+        standard(
+            request,
+            &Value::Null,
+            &[demand_manifest(), supplier_manifest()],
+        )
+    });
+    for (role, scope_flag, access_flag, access, from, to) in [
+        (
+            "demand",
+            "--company",
+            "--demand-access",
+            "demandAccess",
+            "101",
+            "202",
+        ),
+        (
+            "supplier",
+            "--supplier",
+            "--supplier-access",
+            "supplierAccess",
+            "SUP001",
+            "SUP002",
+        ),
+    ] {
+        let cli = Cli::new(&gateway);
+        cli.sync(&["--role", role, scope_flag, from, access_flag, "owner"], 0);
+        assert_eq!(cli.saved()["scope"][access], "owner");
+        cli.action(&format!("{role}.company.switch"), json!({"id":to}), 0);
+        let scope = &cli.saved()["scope"];
+        assert_eq!(scope[&scope_flag[2..]], to);
+        assert!(scope[access].is_null(), "{scope}");
+    }
+}
+
+#[test]
+fn explicit_role_sync_never_loses_the_saved_scope() {
+    let cases = [
+        (
+            demand_entry(),
+            demand_manifest(),
+            "companies",
+            vec!["--company", "202"],
+        ),
+        (
+            supplier_entry(),
+            supplier_manifest(),
+            "suppliers",
+            vec!["--supplier", "SUP002"],
+        ),
+        (
+            supporter_entry(),
+            supporter_manifest(),
+            "lanes",
+            vec![
+                "--lane",
+                "individual_or_business",
+                "--lane-id",
+                "88",
+                "--delegated-workspace",
+                "ws_1",
+            ],
+        ),
+    ];
+    for (mut entry, manifest, list, select) in cases {
+        for key in [
+            "activeScopeId",
+            "activeAccess",
+            "activeLane",
+            "activeLaneId",
+        ] {
+            entry[key] = Value::Null;
+        }
+        entry["scopeSelectionRequired"] = json!(true);
+        let role = entry["role"].as_str().unwrap().to_owned();
+        let sync = ["--role", role.as_str()];
+        let account = Arc::new(Mutex::new(who(vec![entry.clone()], None)));
+        let current = account.clone();
+        let gateway = Gateway::new(move |request| {
+            standard(
+                request,
+                &current.lock().unwrap(),
+                std::slice::from_ref(&manifest),
+            )
+        });
+        let cli = Cli::new(&gateway);
+
+        // Nothing saved yet: the choice is the user's.
+        let error = cli.sync(&sync, 1);
+        assert_eq!(error["error"], "SCOPE_SELECTION_REQUIRED");
+        assert_eq!(error["roles"][0][list], entry[list]);
+        assert!(!cli.session_path().exists());
+
+        // A saved scope that is still granted is kept.
+        cli.sync(&[&sync[..], &select].concat(), 0);
+        let saved = cli.saved();
+        let status = cli.sync(&sync, 0);
+        assert!(status["whoamiWarning"].is_null());
+        assert_eq!(cli.saved()["scope"], saved["scope"]);
+
+        // A scope saved for another server says nothing about this one.
+        let mut foreign = saved.clone();
+        foreign["server"] = json!("http://127.0.0.1:1");
+        fs::write(cli.session_path(), foreign.to_string()).unwrap();
+        assert_eq!(cli.sync(&sync, 1)["error"], "SCOPE_SELECTION_REQUIRED");
+        assert_eq!(cli.saved(), foreign);
+        fs::write(cli.session_path(), saved.to_string()).unwrap();
+
+        // The saved scope was revoked, then the role, then every role.
+        let mut others = entry.clone();
+        let text = others[list].to_string();
+        let text = text.replace("202", "303").replace("SUP002", "SUP003");
+        others[list] = serde_json::from_str(&text.replace("88", "89")).unwrap();
+        for (roles, reason) in [
+            (vec![others], "SCOPE_SELECTION_REQUIRED"),
+            (vec![admin_entry()], "ROLE_NOT_AUTHORIZED"),
+            (vec![], "NO_AUTHORIZED_ROLE"),
+        ] {
+            *account.lock().unwrap() = who(roles, None);
+            assert_eq!(cli.sync(&sync, 1)["error"], reason);
+            assert_eq!(cli.saved(), saved);
+        }
+    }
+}
+
+#[test]
 fn supporter_lanes_and_workspaces() {
     let gateway = Gateway::account(
         who(vec![supporter_entry()], None),
