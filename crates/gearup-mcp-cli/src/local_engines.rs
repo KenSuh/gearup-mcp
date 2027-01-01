@@ -3,7 +3,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use gearup_floorplan::{FloorPlanError, raster_size, vectorize_raster};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Component, Path, PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 pub struct EngineTool {
     pub name: &'static str,
@@ -125,42 +129,71 @@ pub fn run(tool: &EngineTool, mut args: Value) -> Result<Value> {
     serde_json::from_str(&handler(&args.to_string())).map_err(|_| "INVALID_ENGINE_RESPONSE".into())
 }
 
+/// The path of an input file. MCP callers name it relative to GEARUP_FILE_ROOT and cannot leave it.
 pub fn scoped_path(path: &str, mcp: bool) -> Result<PathBuf> {
     if !mcp {
         return Ok(path.into());
     }
-    let root = std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?;
-    let root = Path::new(&root)
-        .canonicalize()
-        .map_err(|_| "INVALID_FILE_ROOT")?;
-    let target = root
-        .join(path)
-        .canonicalize()
-        .map_err(|_| "INPUT_OPEN_FAILED")?;
-    if !target.starts_with(root) {
-        return Err("PATH_OUTSIDE_ROOT".into());
-    }
-    Ok(target)
+    let parts = relative_parts(path)?;
+    input_beneath(&file_root()?, &parts)
 }
 
 /// Like `scoped_path`, for a folder that may not exist yet. Nothing is created.
 pub fn scoped_output_dir(path: &str, mcp: bool) -> Result<PathBuf> {
-    let path = Path::new(path);
     if !mcp {
         return std::path::absolute(path).map_err(|_| "INVALID_PATH".into());
     }
-    if path.components().any(|part| part == Component::ParentDir) {
-        return Err("PATH_OUTSIDE_ROOT".into());
+    let parts = relative_parts(path)?;
+    output_beneath(&file_root()?, &parts)
+}
+
+fn file_root() -> Result<PathBuf> {
+    let root = std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?;
+    fs::canonicalize(root).map_err(|_| "INVALID_FILE_ROOT".into())
+}
+
+/// The names in a relative path. An absolute path, a Windows drive or `..` is refused from its text
+/// alone, so the answer does not tell whether the file exists.
+fn relative_parts(path: &str) -> Result<PathBuf> {
+    let mut parts = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("PATH_OUTSIDE_ROOT".into());
+            }
+        }
     }
-    let root = PathBuf::from(std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?);
-    // The missing part has no links to follow, so the part that exists decides.
-    let existing = path
-        .ancestors()
-        .find(|part| root.join(part).exists())
-        .and_then(Path::to_str)
-        .ok_or("INVALID_FILE_ROOT")?;
-    let missing = path.strip_prefix(existing).map_err(|_| "INVALID_PATH")?;
-    Ok(scoped_path(existing, mcp)?.join(missing))
+    Ok(parts)
+}
+
+/// Links are followed as long as they stay in the root. One that leads out gets the same answer
+/// whether or not there is something at its end.
+fn input_beneath(root: &Path, parts: &Path) -> Result<PathBuf> {
+    match root.join(parts).canonicalize() {
+        Ok(target) if target.starts_with(root) => Ok(target),
+        Ok(_) => Err("PATH_OUTSIDE_ROOT".into()),
+        Err(_) => {
+            output_beneath(root, parts)?;
+            Err("INPUT_OPEN_FAILED".into())
+        }
+    }
+}
+
+/// Refuses every link, also one to a missing target, which `Path::exists` would call missing.
+fn output_beneath(root: &Path, parts: &Path) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for part in parts {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => return Err("PATH_OUTSIDE_ROOT".into()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => return Err("INVALID_PATH".into()),
+        }
+    }
+    Ok(path)
 }
 
 #[derive(Deserialize)]
@@ -208,4 +241,99 @@ pub fn validate_landing(input: &Value, mcp: bool) -> Result<Value> {
         .map(|f| &f["code"])
         .collect();
     Ok(json!({"valid":report["ok"],"errors":errors}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason(result: Result<PathBuf>) -> String {
+        match result {
+            Err(Error::Local(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// GEARUP_FILE_ROOT is not even read for these, so the text of the path decides on its own.
+    #[test]
+    fn a_path_that_is_not_relative_is_refused_unseen() {
+        let mut paths = vec![
+            "/",
+            "/etc/passwd",
+            "/definitely-nonexistent-host-file-xyz",
+            "..",
+            "../etc/passwd",
+            "a/../../b",
+            "a/..",
+        ];
+        if cfg!(windows) {
+            paths.extend([
+                "C:",
+                "C:plan.png",
+                r"C:\plan.png",
+                r"\plan.png",
+                r"\\host\share\a",
+            ]);
+        }
+        for path in paths {
+            assert_eq!(reason(scoped_path(path, true)), "PATH_OUTSIDE_ROOT");
+            assert_eq!(reason(scoped_output_dir(path, true)), "PATH_OUTSIDE_ROOT");
+        }
+        assert_eq!(relative_parts("./a/./b/").unwrap(), Path::new("a/b"));
+        assert_eq!(scoped_path("../a", false).unwrap(), Path::new("../a"));
+    }
+
+    #[test]
+    fn a_path_beneath_the_root_need_not_exist_for_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        let file = Path::new("file");
+        assert_eq!(input_beneath(&root, file).unwrap(), root.join("file"));
+        for missing in ["missing", "a/b", "file/below"] {
+            let missing = Path::new(missing);
+            let output = output_beneath(&root, missing).unwrap();
+            assert_eq!(output, root.join(missing));
+            assert_eq!(reason(input_beneath(&root, missing)), "INPUT_OPEN_FAILED");
+        }
+        assert_eq!(output_beneath(&root, Path::new("")).unwrap(), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_out_of_the_root_or_tell_what_is_there() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        fs::create_dir_all(root.join("inside")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file"), "").unwrap();
+        fs::write(root.join("inside/file"), "").unwrap();
+        symlink("/tmp/nonexistent-outside-target", root.join("escape")).unwrap();
+        symlink(&outside, root.join("outside")).unwrap();
+        symlink("escape", root.join("chain")).unwrap();
+        symlink("../escape", root.join("inside/up")).unwrap();
+        symlink("inside", root.join("near")).unwrap();
+        for path in [
+            "escape",
+            "escape/new",
+            "chain",
+            "inside/up/new",
+            "outside",
+            "outside/file",
+            "outside/missing",
+            "outside/file/below",
+        ] {
+            let parts = Path::new(path);
+            assert_eq!(reason(input_beneath(&root, parts)), "PATH_OUTSIDE_ROOT");
+            assert_eq!(reason(output_beneath(&root, parts)), "PATH_OUTSIDE_ROOT");
+        }
+        // Reading through a link that stays inside is fine. Writing through any link is not.
+        let near = Path::new("near/file");
+        let found = input_beneath(&root, near).unwrap();
+        assert_eq!(found, root.join("inside/file"));
+        assert_eq!(reason(output_beneath(&root, near)), "PATH_OUTSIDE_ROOT");
+    }
 }

@@ -179,14 +179,25 @@ fn demand_floorplan_action_runs_the_local_engine() {
     let call = |path: &str| json!({"name":"gearup.run_action","arguments":{"actionId":id,"input":{"sourcePath":path}}});
     let replies = stdio_calls(
         gearup(dir).env("GEARUP_FILE_ROOT", &root),
-        vec![call("plan.png"), call("../outside.png")],
+        vec![
+            call("plan.png"),
+            call("missing.png"),
+            call("../outside.png"),
+            call("/etc/passwd"),
+            call("/definitely-nonexistent-host-file-xyz"),
+        ],
     );
     assert_eq!(replies[0]["structuredContent"]["result"]["unit"], "px");
-    assert_eq!(replies[1]["isError"], true);
     assert_eq!(
         replies[1]["structuredContent"]["error"],
-        "PATH_OUTSIDE_ROOT"
+        "INPUT_OPEN_FAILED"
     );
+    // The answer does not tell whether a file outside the root exists.
+    for reply in &replies[2..] {
+        assert_eq!(reply["isError"], true);
+        assert_eq!(reply["structuredContent"]["error"], "PATH_OUTSIDE_ROOT");
+        assert_eq!(reply["structuredContent"], replies[2]["structuredContent"]);
+    }
     let replies = stdio_calls(
         gearup(dir).env_remove("GEARUP_FILE_ROOT"),
         vec![call("plan.png")],
@@ -611,13 +622,13 @@ fn no_closed_taxonomy_in_rust_sources() {
 #[tokio::test]
 async fn presigned_transfers_are_separate_from_gateway() {
     use gearup_mcp_cli::remote_bridge::{download, upload};
-    let (url, worker) = mock(vec![
+    let (server, worker) = mock(vec![
         ("text/plain", String::new()),
         ("text/plain", "payload".into()),
     ]);
-    let url = format!("{url}/object?signature=mock");
-    upload(&url, b"payload".to_vec()).await.unwrap();
-    assert_eq!(download(&url).await.unwrap(), b"payload");
+    let url = format!("{server}/object?signature=mock");
+    upload(&server, &url, b"payload".to_vec()).await.unwrap();
+    assert_eq!(download(&server, &url).await.unwrap(), b"payload");
     let req = worker.join().unwrap();
     assert!(req[0].0.starts_with("PUT /object?signature=mock "));
     assert_eq!(req[0].1, b"payload");

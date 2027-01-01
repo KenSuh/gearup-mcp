@@ -258,6 +258,55 @@ fn rejects_bombs_traversal_and_malformed_xml() {
     }
 }
 #[test]
+fn rejects_paths_that_differ_only_in_case() {
+    for path in [
+        "PPT/Slides/Slide2.xml",
+        "ppt/media/I.PNG",
+        "ppt/media/i.png/",
+    ] {
+        let parts: [(&str, &[u8]); 3] = [(SLIDE, b"<s/>"), ("ppt/media/i.png", PNG), (path, b"")];
+        let input = archive(&parts);
+        assert!(
+            matches!(inspect_pptx(&input), Err(OoxmlError::InvalidPackage)),
+            "{path}"
+        );
+        assert!(inspect_pptx(&archive(&parts[..2])).is_ok());
+    }
+    let input = archive(&[
+        ("mimetype", b"application/hwp+zip"),
+        (SEC, b"<s/>"),
+        ("contents/SECTION0.xml", b"<s/>"),
+    ]);
+    assert!(matches!(
+        inspect_hwpx(&input),
+        Err(OoxmlError::InvalidPackage)
+    ));
+}
+#[test]
+fn rejects_compression_other_than_stored_and_deflated() {
+    let with_method = |method: u16| {
+        let mut input = archive(&[(SLIDE, b"<s/>")]);
+        // The method is 8 bytes into the local header and 10 into the one of the directory.
+        for (signature, offset) in [(b"PK\x03\x04", 8), (b"PK\x01\x02", 10)] {
+            let at = input.windows(4).position(|w| w == signature).unwrap() + offset;
+            assert_eq!(input[at..at + 2], 8u16.to_le_bytes());
+            input[at..at + 2].copy_from_slice(&method.to_le_bytes());
+        }
+        input
+    };
+    assert!(inspect_pptx(&with_method(8)).is_ok());
+    // Deflate64, BZIP2, LZMA, Zstandard, XZ, PPMd and a number that means nothing.
+    for method in [9, 12, 14, 93, 95, 98, 1234] {
+        assert!(
+            matches!(
+                inspect_pptx(&with_method(method)),
+                Err(OoxmlError::InvalidPackage)
+            ),
+            "{method}"
+        );
+    }
+}
+#[test]
 fn service_all_operations() {
     for (family, data, part) in [("pptx", ppt(), SLIDE), ("hwpx", hwp(), SEC)] {
         for action in ["inspect", "patch"] {

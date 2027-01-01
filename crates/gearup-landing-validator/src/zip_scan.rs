@@ -88,7 +88,8 @@ pub fn scan_zip(bytes: &[u8]) -> Result<Files, Error> {
         if size > entry.compressed_size().saturating_mul(50) {
             return Err(err("ZIP_COMPRESSION_RATIO"));
         }
-        let mut data = Vec::with_capacity(size as usize);
+        // The size is only a claim until the data has been read.
+        let mut data = Vec::with_capacity((size as usize).min(64 * 1024));
         let file = entry.with_reader(&mut reader, Default::default())?;
         file.take(size + 1)
             .read_to_end(&mut data)

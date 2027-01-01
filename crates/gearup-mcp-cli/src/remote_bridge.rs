@@ -5,9 +5,19 @@ use crate::{
     session::{Role, Scope, Session},
     whoami::WhoAmI,
 };
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{
+    Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
+};
 use serde_json::{Value, json};
-use std::{env, io, net::IpAddr, sync::OnceLock, time::Duration};
+use std::{
+    env,
+    fmt::{self, Display, Formatter},
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::OnceLock,
+    time::Duration,
+};
 
 pub const MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_TOOL_RESPONSE_BYTES: usize = 68 * 1024 * 1024;
@@ -24,23 +34,83 @@ fn is_loopback(url: &Url) -> bool {
     url.host_str() == Some("localhost") || ip_literal(url).is_some_and(|ip| ip.is_loopback())
 }
 
-/// Whether the host is this computer or an address of a private network. Names are not resolved.
+/// Whether the address is on the public internet. `IpAddr::is_global` is not stable yet.
+fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                // This network, and the reserved range that ends with the broadcast address.
+                || a == 0
+                || a >= 240
+                // Carrier-grade NAT, benchmarks, protocol assignments and the old 6to4 relays.
+                || (a == 100 && b & 0xc0 == 64)
+                || (a == 198 && b & 0xfe == 18)
+                || [a, b, c] == [192, 0, 0]
+                || [a, b, c] == [192, 88, 99])
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            // Public addresses are all in 2000::/3. Loopback, NAT64, unique local, link-local and
+            // multicast addresses are not. Within it, Teredo and 6to4 carry an IPv4 address.
+            a & 0xe000 == 0x2000
+                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && a != 0x2002
+                && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+/// Whether the host is this computer or an address that is not public. Names are not resolved here.
+/// `PublicOnly` checks what they resolve to.
 fn is_internal(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-    if host == "localhost" || host.ends_with(".localhost") {
-        return true;
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || ip_literal(url).is_some_and(|ip| !is_public(ip))
+}
+
+#[derive(Debug)]
+struct InternalAddress;
+
+impl Display for InternalAddress {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("the name resolves to an address that is not public")
     }
-    match ip_literal(url).map(|ip| ip.to_canonical()) {
-        Some(IpAddr::V4(ip)) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
-        }
-        Some(IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_unspecified()
-        }
-        None => false,
+}
+
+impl std::error::Error for InternalAddress {}
+
+/// The resolver of the operating system.
+struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            Ok(Box::new(found.collect::<Vec<_>>().into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Refuses a name if any of its addresses is not public. reqwest connects to the very addresses
+/// that were checked, so a different answer to a later lookup changes nothing.
+struct PublicOnly<R>(R);
+
+impl<R: Resolve> Resolve for PublicOnly<R> {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolving = self.0.resolve(name);
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = resolving.await?.collect();
+            if !found.iter().all(|address| is_public(address.ip())) {
+                return Err(InternalAddress.into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
     }
 }
 
@@ -70,16 +140,27 @@ pub(crate) fn origin_of(value: &str) -> Result<String> {
     Ok(url(value)?.origin().ascii_serialization())
 }
 
-/// The client of this process for everything but installer downloads, which have their own. It holds
+/// The settings that all clients share. Each redirect is left to the caller.
+fn direct() -> ClientBuilder {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+}
+
+/// A client that connects to public addresses only. hyper does not resolve IP addresses in a URL, so
+/// those need `is_internal` first. A proxy would resolve the name itself, so none is used.
+fn public_only(resolver: impl Resolve + 'static) -> ClientBuilder {
+    direct().no_proxy().dns_resolver(PublicOnly(resolver))
+}
+
+/// The client of this process for everything but storage hosts, which have their own. It holds
 /// no token or cookie. Each request brings those itself.
 pub(crate) fn client() -> Result<&'static Client> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client);
     }
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
+    let client = direct()
         // Node closes an idle connection after 5 seconds. A POST sent at that moment would fail.
         .pool_idle_timeout(Duration::from_secs(4))
         .build()
@@ -223,7 +304,15 @@ pub(crate) fn rpc_error(rpc: &mut Value) -> Option<Error> {
 }
 
 async fn deliver(request: RequestBuilder) -> Result<Response> {
-    request.send().await.map_err(|_| "NETWORK_ERROR".into())
+    request.send().await.map_err(|error| {
+        let mut causes =
+            std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
+        if causes.any(|cause| cause.is::<InternalAddress>()) {
+            "UNSAFE_URL".into()
+        } else {
+            "NETWORK_ERROR".into()
+        }
+    })
 }
 
 /// Sends a request with its token. A stored login is renewed at most once: before the request if
@@ -340,7 +429,8 @@ fn redirect_target(response: &Response) -> Result<Url> {
 }
 
 /// Streams a release into `sink`, from where `server` said it is stored. Unless the server is this
-/// computer itself, neither it nor a storage host may lead to an unencrypted or internal address.
+/// computer itself, neither it nor a storage host may lead to an unencrypted or internal address,
+/// also not through a name that resolves to one.
 pub(crate) async fn download_release(
     server: &str,
     target: Url,
@@ -349,21 +439,25 @@ pub(crate) async fn download_release(
 ) -> Result<()> {
     let local = is_loopback(&url(server)?);
     let allowed = |hop: &Url| local || (hop.scheme() == "https" && !is_internal(hop));
-    follow_release(target, allowed, limit, sink).await
+    let client = if local {
+        direct()
+    } else {
+        public_only(SystemResolver)
+    };
+    follow_release(client, target, allowed, limit, sink).await
 }
 
 /// The storage host is not the gateway, so this uses a client of its own and sends neither a token
 /// nor a cookie, on any redirect. Every address has to be `allowed` before anything is sent to it.
 async fn follow_release(
+    client: ClientBuilder,
     mut target: Url,
     allowed: impl Fn(&Url) -> bool,
     limit: u64,
     mut sink: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<()> {
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    let client = client
         .referer(false)
-        .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(30 * 60))
         .build()
@@ -372,11 +466,7 @@ async fn follow_release(
         if !allowed(&target) {
             return Err("UNSAFE_URL".into());
         }
-        let mut response = client
-            .get(target)
-            .send()
-            .await
-            .map_err(|_| "NETWORK_ERROR")?;
+        let mut response = deliver(client.get(target)).await?;
         if response.status().is_redirection() {
             target = redirect_target(&response)?;
             continue;
@@ -540,20 +630,41 @@ pub(crate) async fn live_reload(
     Err("SSE_CLOSED".into())
 }
 
-pub async fn download(presigned: &str) -> Result<Vec<u8>> {
-    let req = client()?
-        .get(url(presigned)?)
+/// The client for an address that `server` signed. It may be on this computer only if the server is
+/// too, at the same origin. Any other address has to be encrypted and public.
+fn storage_client(server: &str, target: &Url) -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if is_loopback(target) && origin_of(server)? == target.origin().ascii_serialization() {
+        return client();
+    }
+    if target.scheme() != "https" || is_internal(target) {
+        return Err("UNSAFE_URL".into());
+    }
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = public_only(SystemResolver)
+        .build()
+        .map_err(|_| "CLIENT_INIT_FAILED")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+pub async fn download(server: &str, presigned: &str) -> Result<Vec<u8>> {
+    let target = url(presigned)?;
+    let req = storage_client(server, &target)?
+        .get(target)
         .timeout(Duration::from_secs(120));
     body(send(req, &mut Auth::Anonymous).await?, TRANSFER_LIMIT).await
 }
 
-pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
+pub async fn upload(server: &str, presigned: &str, data: Vec<u8>) -> Result<()> {
     if data.len() > TRANSFER_LIMIT {
         return Err("UPLOAD_TOO_LARGE".into());
     }
+    let target = url(presigned)?;
     send(
-        client()?
-            .put(url(presigned)?)
+        storage_client(server, &target)?
+            .put(target)
             .timeout(Duration::from_secs(120))
             .body(data),
         &mut Auth::Anonymous,
@@ -616,7 +727,7 @@ mod tests {
             }
         });
         for _ in 0..2 {
-            assert_eq!(download(&address).await.unwrap(), b"ok");
+            assert_eq!(download(&address, &address).await.unwrap(), b"ok");
         }
         served.join().unwrap();
     }
@@ -643,9 +754,43 @@ mod tests {
             ("[::ffff:10.0.0.1]", true),
             ("[fe80::1]", true),
             ("[fd00::1]", true),
+            ("0.1.2.3", true),
+            ("100.64.0.1", true),
+            ("100.100.100.200", true),
+            ("100.127.255.255", true),
+            ("192.0.0.8", true),
+            ("192.0.2.1", true),
+            ("192.88.99.1", true),
+            ("198.18.0.1", true),
+            ("198.19.255.255", true),
+            ("198.51.100.1", true),
+            ("203.0.113.1", true),
+            ("224.0.0.1", true),
+            ("239.255.255.255", true),
+            ("240.0.0.1", true),
+            ("255.255.255.255", true),
+            ("[::127.0.0.1]", true),
+            ("[::ffff:100.64.0.1]", true),
+            ("[64:ff9b::7f00:1]", true),
+            ("[64:ff9b::808:808]", true),
+            ("[64:ff9b:1::1]", true),
+            ("[100::1]", true),
+            ("[2001::1]", true),
+            ("[2001:db8::1]", true),
+            ("[2002:7f00:1::]", true),
+            ("[3fff::1]", true),
+            ("[fec0::1]", true),
+            ("[ff02::1]", true),
             ("172.32.0.1", false),
             ("8.8.8.8", false),
+            ("100.63.255.255", false),
+            ("100.128.0.1", false),
+            ("198.17.0.1", false),
+            ("198.20.0.1", false),
+            ("223.255.255.255", false),
             ("[2606:4700::1]", false),
+            ("[2001:4860:4860::8888]", false),
+            ("[::ffff:8.8.8.8]", false),
             ("localhost.example", false),
             ("storage.example", false),
         ] {
@@ -688,9 +833,147 @@ mod tests {
             socket.write_all(head.as_bytes()).unwrap();
         });
         let port = first.port();
-        let result = follow_release(first, |hop| hop.port() == port, 10, |_| Ok(())).await;
+        let result =
+            follow_release(direct(), first, |hop| hop.port() == port, 10, |_| Ok(())).await;
         served.join().unwrap();
         assert!(matches!(result, Err(Error::Local(reason)) if reason == "UNSAFE_URL"));
         assert!(next.accept().is_err());
+    }
+
+    /// Gives every name the same addresses, as a name server that an attacker controls could.
+    struct Answers(Vec<SocketAddr>);
+
+    impl Resolve for Answers {
+        fn resolve(&self, _: Name) -> Resolving {
+            let answers = self.0.clone();
+            Box::pin(async move { Ok(Box::new(answers.into_iter()) as Addrs) })
+        }
+    }
+
+    fn reason<T: std::fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Local(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_names_with_nothing_but_public_addresses_resolve() {
+        let resolve = async |answers: &[&str]| {
+            let answers = answers
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0));
+            let guard = PublicOnly(Answers(answers.collect()));
+            let found = guard.resolve("storage.example".parse().unwrap()).await;
+            found.map(|found| found.map(|a| a.ip().to_string()).collect::<Vec<_>>())
+        };
+        for answers in [
+            &["127.0.0.1"][..],
+            &["169.254.169.254"],
+            &["100.100.100.200"],
+            &["::ffff:10.0.0.1"],
+            &["64:ff9b::7f00:1"],
+            &["8.8.8.8", "127.0.0.1"],
+        ] {
+            let error = resolve(answers).await.unwrap_err();
+            assert!(error.is::<InternalAddress>(), "{answers:?}: {error}");
+        }
+        let public = ["8.8.8.8", "2606:4700::1"];
+        assert_eq!(resolve(&public).await.unwrap(), public);
+    }
+
+    /// The URL looks fine, so only the resolver can tell where the name leads.
+    #[tokio::test]
+    async fn a_name_that_resolves_to_an_internal_address_is_never_connected_to() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listening = listener.local_addr().unwrap();
+        let target = Url::parse(&format!("https://storage.example:{}/", listening.port())).unwrap();
+        assert!(!is_internal(&target));
+        for answers in [
+            vec![listening],
+            vec![([169, 254, 169, 254], 0).into()],
+            vec![([8, 8, 8, 8], 0).into(), listening],
+        ] {
+            let client = public_only(Answers(answers));
+            let allowed = |hop: &Url| hop.scheme() == "https" && !is_internal(hop);
+            let result = follow_release(client, target.clone(), allowed, 10, |_| Ok(())).await;
+            assert_eq!(reason(result), "UNSAFE_URL");
+        }
+        assert!(listener.accept().is_err());
+
+        // Without the guard the same answer does reach the listener.
+        let client = direct().no_proxy().dns_resolver(Answers(vec![listening]));
+        let request = client.build().unwrap().get(target);
+        let sent = tokio::spawn(deliver(request.timeout(Duration::from_secs(5))));
+        let mut accepted = listener.accept();
+        for _ in 0..200 {
+            if accepted.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            accepted = listener.accept();
+        }
+        assert!(accepted.is_ok());
+        drop(accepted);
+        assert_eq!(reason(sent.await.unwrap()), "NETWORK_ERROR");
+    }
+
+    /// Only a server on this computer may sign an address on it, and only its own.
+    #[tokio::test]
+    async fn presigned_transfers_refuse_internal_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listening = listener.local_addr().unwrap();
+        let local = format!("http://{listening}/file");
+        for (server, presigned) in [
+            ("https://gearup.kr", local.as_str()),
+            ("http://127.0.0.1:1", &local),
+            ("https://gearup.kr", &format!("https://{listening}/file")),
+            ("https://gearup.kr", "https://localhost/file"),
+            ("https://gearup.kr", "https://100.64.0.1/file"),
+            ("https://gearup.kr", "https://169.254.169.254/file"),
+            ("https://gearup.kr", "https://[64:ff9b::7f00:1]/file"),
+            (&local, "https://10.0.0.1/file"),
+        ] {
+            assert_eq!(reason(download(server, presigned).await), "UNSAFE_URL");
+            let sent = upload(server, presigned, b"data".to_vec()).await;
+            assert_eq!(reason(sent), "UNSAFE_URL", "{presigned}");
+        }
+        assert!(listener.accept().is_err());
+    }
+
+    /// A proxy would look the name up again, out of reach of the guard. The variables are read once
+    /// per process, so the test runs itself again with a proxy set.
+    #[test]
+    fn a_proxy_does_not_get_around_the_resolver() {
+        const NAME: &str = "remote_bridge::tests::a_proxy_does_not_get_around_the_resolver";
+        if env::var_os("GEARUP_TEST_PROXIED").is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = public_only(Answers(vec![([127, 0, 0, 1], 0).into()]));
+            let request = client.build().unwrap().get("https://storage.example/");
+            assert_eq!(reason(runtime.block_on(deliver(request))), "UNSAFE_URL");
+            return;
+        }
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("GEARUP_TEST_PROXIED", "1")
+            .envs(["HTTPS_PROXY", "https_proxy", "ALL_PROXY"].map(|name| (name, &address)))
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && told.contains("1 passed"),
+            "{told}"
+        );
+        assert!(proxy.accept().is_err());
     }
 }

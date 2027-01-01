@@ -650,9 +650,11 @@ fn mcp_downloads_stay_beneath_the_file_root() {
     let outside = cli.dir.path().join("outside");
     fs::create_dir(&outside).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    for (target, link) in [(&outside, "link"), (&outside.join("new"), "dangling")] {
+        std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+    }
     let links: &[&str] = if cfg!(unix) {
-        &["link", "link/new"]
+        &["link", "link/new", "dangling", "dangling/new"]
     } else {
         &[]
     };

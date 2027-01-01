@@ -40,9 +40,11 @@ fn tool(name: &'static str, description: &'static str, fields: &str, required: &
             "role" => json!({"type":"string","enum":["demand","supplier","supporter","admin"]}),
             "lane" => json!({"type":"string","enum":LANES}),
             "input" if name == "gearup.run_action" => json!({"type":"object"}),
-            "input" => json!({"type":"string","description":"File beneath GEARUP_FILE_ROOT"}),
+            "input" => {
+                json!({"type":"string","description":"Path of a file, relative to GEARUP_FILE_ROOT"})
+            }
             "outDir" => {
-                json!({"type":"string","description":"Folder beneath GEARUP_FILE_ROOT. Defaults to gearup-remote"})
+                json!({"type":"string","description":"Path of a folder, relative to GEARUP_FILE_ROOT. Defaults to gearup-remote"})
             }
             "bytesBase64" | "bytes_base64" => json!({"type":"string","contentEncoding":"base64"}),
             "baseRevision" => json!({"type":["string","integer"]}),
