@@ -76,6 +76,9 @@ impl Gateway {
                 };
                 let (status, content) = answer(&request);
                 seen.lock().unwrap().push(request);
+                if status == NO_ANSWER {
+                    continue;
+                }
                 // A client that stops reading at its size limit closes the socket early.
                 let _ = write!(
                     socket,
@@ -122,6 +125,8 @@ fn standard(request: &Request, who: &Value, manifests: &[Value]) -> (u16, String
 }
 
 const WHOAMI: &str = "GET /api/mcp/whoami";
+/// A status that makes the gateway hang up without a response.
+const NO_ANSWER: u16 = 0;
 
 fn signed(manifest: &Value) -> String {
     let mut manifest = manifest.clone();
@@ -571,12 +576,16 @@ fn explicit_role_sync_never_loses_the_saved_scope() {
             demand_manifest(),
             "companies",
             vec!["--company", "202"],
+            "x-gearup-active-tenant: 202",
+            "gearup_active_tenant=202",
         ),
         (
             supplier_entry(),
             supplier_manifest(),
             "suppliers",
             vec!["--supplier", "SUP002"],
+            "x-gearup-active-supplier: SUP002",
+            "gearup_active_supplier=SUP002",
         ),
         (
             supporter_entry(),
@@ -590,9 +599,11 @@ fn explicit_role_sync_never_loses_the_saved_scope() {
                 "--delegated-workspace",
                 "ws_1",
             ],
+            "x-gearup-supporter-lane: individual_or_business:88",
+            "gearup_mcp_lane=individual_or_business:88",
         ),
     ];
-    for (mut entry, manifest, list, select) in cases {
+    for (mut entry, manifest, list, select, header, cookie) in cases {
         for key in [
             "activeScopeId",
             "activeAccess",
@@ -606,7 +617,12 @@ fn explicit_role_sync_never_loses_the_saved_scope() {
         let sync = ["--role", role.as_str()];
         let account = Arc::new(Mutex::new(who(vec![entry.clone()], None)));
         let current = account.clone();
+        let outage = Arc::new(Mutex::new(None));
+        let failure = outage.clone();
         let gateway = Gateway::new(move |request| {
+            if let Some(status) = failure.lock().unwrap().filter(|_| request.is(WHOAMI)) {
+                return (status, String::new());
+            }
             standard(
                 request,
                 &current.lock().unwrap(),
@@ -627,6 +643,27 @@ fn explicit_role_sync_never_loses_the_saved_scope() {
         let status = cli.sync(&sync, 0);
         assert!(status["whoamiWarning"].is_null());
         assert_eq!(cli.saved()["scope"], saved["scope"]);
+        let saved = cli.saved();
+
+        // So is one that whoami cannot confirm, in the session and in every request.
+        for (status, reason) in [(404, "HTTP_404"), (NO_ANSWER, "NETWORK_ERROR")] {
+            *outage.lock().unwrap() = Some(status);
+            let before = gateway.lines().len();
+            assert_eq!(cli.sync(&sync, 0)["whoamiWarning"], reason);
+            assert_eq!(cli.saved(), saved);
+            let manifest_route = format!("GET /mcp/{role}/manifest");
+            assert_eq!(gateway.lines()[before..], [manifest_route.as_str(), WHOAMI]);
+            let post_route = format!("POST /mcp/{role}");
+            cli.mcp(&[], None)
+                .call("catalog.list_taxonomies", json!({"kind":"industry"}));
+            assert_eq!(gateway.lines()[before + 2..], [post_route.as_str()]);
+            for route in [&manifest_route, &post_route] {
+                let headers = gateway.last_headers(route);
+                assert!(headers.contains(header), "{reason} {headers}");
+                assert!(headers.contains(cookie), "{reason} {headers}");
+            }
+        }
+        *outage.lock().unwrap() = None;
 
         // A scope saved for another server says nothing about this one.
         let mut foreign = saved.clone();
@@ -651,6 +688,79 @@ fn explicit_role_sync_never_loses_the_saved_scope() {
             assert_eq!(cli.saved(), saved);
         }
     }
+}
+
+#[test]
+fn explicit_role_sync_replaces_only_the_named_parts() {
+    let up = Arc::new(Mutex::new(false));
+    let live = up.clone();
+    let gateway = Gateway::new(move |request| {
+        if request.is(WHOAMI) && !*live.lock().unwrap() {
+            return (404, String::new());
+        }
+        standard(
+            request,
+            &who(vec![demand_entry(), supporter_entry()], None),
+            &[demand_manifest(), supporter_manifest()],
+        )
+    });
+    let cli = Cli::new(&gateway);
+    let demand = |extra: &[&str]| {
+        let status = cli.sync(&[&["--role", "demand"], extra].concat(), 0);
+        (status["company"].clone(), status["demandAccess"].clone())
+    };
+    demand(&["--company", "101", "--demand-access", "owner"]);
+    assert_eq!(
+        demand(&["--demand-access", "delegate"]),
+        (json!("101"), json!("delegate"))
+    );
+    assert_eq!(
+        demand(&["--company", "101"]),
+        (json!("101"), json!("delegate"))
+    );
+    // Another company never inherits the access.
+    assert_eq!(demand(&["--company", "202"]), (json!("202"), Value::Null));
+
+    // A narrower access that the user chose outlives a live lookup. A derived one is looked up.
+    demand(&["--company", "101", "--demand-access", "delegate"]);
+    *up.lock().unwrap() = true;
+    assert_eq!(demand(&[]), (json!("101"), json!("delegate")));
+    assert_eq!(
+        demand(&["--company", "202"]),
+        (json!("202"), json!("delegate"))
+    );
+    assert_eq!(
+        demand(&["--company", "101"]),
+        (json!("101"), json!("owner"))
+    );
+
+    *up.lock().unwrap() = false;
+    let supporter = |extra: &[&str]| {
+        cli.sync(&[&["--role", "supporter"], extra].concat(), 0);
+        let scope = cli.saved()["scope"].clone();
+        [
+            scope["lane"].clone(),
+            scope["laneId"].clone(),
+            scope["delegatedWorkspace"].clone(),
+        ]
+    };
+    // Another role starts without a selection.
+    assert_eq!(supporter(&[]), [Value::Null, Value::Null, Value::Null]);
+    let member = [json!("association_member"), json!("55"), Value::Null];
+    assert_eq!(
+        supporter(&["--lane", "association_member", "--lane-id", "55"]),
+        member
+    );
+    assert_eq!(supporter(&["--lane", "association_member"]), member);
+    assert_eq!(
+        supporter(&["--delegated-workspace", "ws_1"]),
+        [json!("association_member"), json!("55"), json!("ws_1")]
+    );
+    // An ID never moves to another kind of lane.
+    assert_eq!(
+        supporter(&["--lane", "individual_or_business"]),
+        [json!("individual_or_business"), Value::Null, json!("ws_1")]
+    );
 }
 
 #[test]

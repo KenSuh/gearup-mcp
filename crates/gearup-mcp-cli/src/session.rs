@@ -64,6 +64,46 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// Fills what this scope leaves out from `saved`. An access or a lane ID only follows the
+    /// company or lane it was saved for.
+    pub(crate) fn inherit(mut self, saved: &Self) -> Self {
+        fn fill(
+            (key, value): (&mut Option<String>, &mut Option<String>),
+            (saved_key, saved_value): (&Option<String>, &Option<String>),
+        ) {
+            if key.is_none() || key == saved_key {
+                key.clone_from(saved_key);
+                if value.is_none() {
+                    value.clone_from(saved_value);
+                }
+            }
+        }
+        fill(
+            (&mut self.company, &mut self.demand_access),
+            (&saved.company, &saved.demand_access),
+        );
+        fill(
+            (&mut self.supplier, &mut self.supplier_access),
+            (&saved.supplier, &saved.supplier_access),
+        );
+        fill(
+            (&mut self.lane, &mut self.lane_id),
+            (&saved.lane, &saved.lane_id),
+        );
+        if self.delegated_workspace.is_none() {
+            self.delegated_workspace
+                .clone_from(&saved.delegated_workspace);
+        }
+        self
+    }
+
+    /// The access on the selected company or supplier.
+    pub(crate) fn access(&self) -> Option<&str> {
+        self.demand_access
+            .as_deref()
+            .or(self.supplier_access.as_deref())
+    }
+
     pub fn cookie(&self, role: Role) -> Result<Option<String>> {
         if ((self.company.is_some() || self.demand_access.is_some()) && role != Role::Demand)
             || ((self.supplier.is_some() || self.supplier_access.is_some())

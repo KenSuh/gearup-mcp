@@ -200,13 +200,21 @@ pub async fn sync(
     let Some(role) = role else {
         return connect(server, None, &scope, None, &snapshot, saved_origin).await;
     };
+    let server = remote_bridge::server_url(server)?;
+    scope.cookie(role)?;
+    let saved = snapshot
+        .session(None)
+        .ok()
+        .flatten()
+        .filter(|s| s.server == server && s.role == role);
     let refresh = Refresh {
-        server,
+        server: &server,
         role,
-        scope,
-        saved: snapshot.session(None).ok().flatten(),
-        context: None,
-        recheck_access: false,
+        recheck_access: scope.access().is_none()
+            && saved.as_ref().is_some_and(Session::access_is_derived),
+        wanted: scope,
+        context: saved.as_ref().and_then(|s| s.available_context.clone()),
+        saved: saved.map(|s| s.scope),
     };
     refresh.run(&snapshot, saved_origin).await
 }
@@ -255,35 +263,32 @@ async fn fetch_manifest(
 struct Refresh<'a> {
     server: &'a str,
     role: Role,
-    scope: Scope,
-    /// The session this sync replaces. Its selection is kept where `scope` names none.
-    saved: Option<Session>,
+    /// What the caller named.
+    wanted: Scope,
+    /// The scope this sync replaces, if it belongs to the same server and role. It supplies what
+    /// `wanted` leaves out, from the first request on.
+    saved: Option<Scope>,
     context: Option<WhoAmI>,
-    /// The access in `scope` was not stated by the user for this company, so look it up again.
+    /// The access in `wanted` or `saved` was not stated by the user for this company, so look it up again.
     recheck_access: bool,
 }
 
 impl Refresh<'_> {
     async fn run(self, expected: &Snapshot, saved_origin: Option<String>) -> Result<Value> {
         let server = remote_bridge::server_url(self.server)?;
-        self.scope.cookie(self.role)?;
+        let scope = match &self.saved {
+            Some(saved) => self.wanted.clone().inherit(saved),
+            None => self.wanted.clone(),
+        };
+        scope.cookie(self.role)?;
         let (manifest, used_origin) =
-            fetch_manifest(&server, self.role, &self.scope, saved_origin.as_deref()).await?;
+            fetch_manifest(&server, self.role, &scope, saved_origin.as_deref()).await?;
         let authenticated = used_origin.is_some();
-        let kept = self
-            .saved
-            .filter(|s| s.server == server && s.role == self.role)
-            .map(|s| s.scope);
-        let keeps_selection = self.scope.cookie(self.role)?.is_none()
-            && match &kept {
-                Some(scope) => scope.cookie(self.role)?.is_some(),
-                None => false,
-            };
         let mut session = Session {
             server,
             token_origin: used_origin.or(saved_origin),
             role: self.role,
-            scope: self.scope,
+            scope,
             manifest,
             available_context: self.context,
         };
@@ -291,11 +296,11 @@ impl Refresh<'_> {
         if authenticated
             && (self.recheck_access
                 || session.available_context.is_some()
-                || keeps_selection
+                || session.scope != self.wanted
                 || session.scope_incomplete())
         {
             warning = session
-                .complete_scope(self.recheck_access, kept.as_ref())
+                .complete_scope(self.wanted, self.recheck_access, self.saved.as_ref())
                 .await?;
         }
         session.save(Some(expected))?;
@@ -447,10 +452,11 @@ impl Session {
             }
     }
 
-    /// Fills the missing parts of the scope from whoami, preferring the `kept` selection while it
-    /// is still granted. Returns a warning and changes nothing if whoami is unavailable.
+    /// Fills what `wanted` leaves out from whoami, preferring the `kept` selection while it is
+    /// still granted. Returns a warning and changes nothing if whoami is unavailable.
     async fn complete_scope(
         &mut self,
+        mut wanted: Scope,
         recheck_access: bool,
         kept: Option<&Scope>,
     ) -> Result<Option<String>> {
@@ -460,12 +466,19 @@ impl Session {
             Err(Error::Local(reason)) if whoami_unavailable(&reason) => return Ok(Some(reason)),
             Err(error) => return Err(error),
         };
-        let mut wanted = self.scope.clone();
         if recheck_access {
             wanted.demand_access = None;
             wanted.supplier_access = None;
         }
-        let scope = who.resolve(who.choose_role(Some(self.role))?, &wanted, kept)?;
+        let role = who.choose_role(Some(self.role))?;
+        let mut scope = who.resolve(role, &wanted, kept)?;
+        // A narrower access chosen earlier holds while its company does.
+        if !recheck_access
+            && self.scope.access().is_some()
+            && scope.cookie(role)? == self.scope.cookie(role)?
+        {
+            scope = who.resolve(role, &self.scope, None)?;
+        }
         self.available_context = Some(who.choices());
         // The gateway lists actions per scope, so a newly selected scope needs its own manifest.
         if scope.cookie(self.role)? != self.scope.cookie(self.role)?
@@ -479,14 +492,9 @@ impl Session {
 
     /// True if the session's access came from whoami rather than from a narrower user choice.
     fn access_is_derived(&self) -> bool {
-        let access = self
-            .scope
-            .demand_access
-            .as_deref()
-            .or(self.scope.supplier_access.as_deref());
         self.available_context
             .as_ref()
-            .is_some_and(|who| who.granted_access(self.role, &self.scope) == access)
+            .is_some_and(|who| who.granted_access(self.role, &self.scope) == self.scope.access())
     }
 
     fn check_scope(&self, action: &Value) -> Result<()> {
@@ -626,7 +634,7 @@ impl Session {
         let refresh = Refresh {
             server: &self.server,
             role: self.role,
-            scope,
+            wanted: scope,
             saved: None,
             context: self.available_context.clone(),
             recheck_access: true,
@@ -693,7 +701,7 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
             let refresh = Refresh {
                 server: &session.server,
                 role: session.role,
-                scope: session.scope.clone(),
+                wanted: session.scope.clone(),
                 saved: None,
                 context: session.available_context.clone(),
                 recheck_access: session.access_is_derived(),
