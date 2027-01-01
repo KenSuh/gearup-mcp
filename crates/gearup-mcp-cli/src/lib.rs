@@ -49,6 +49,12 @@ impl GatewayError {
 pub enum Error {
     Local(String),
     Gateway(Box<GatewayError>),
+    /// The gateway turned the stored login down, and renewing it did not help. `gateway` is what it
+    /// said in JSON-RPC, if it did.
+    LoginRefused {
+        http_status: u16,
+        gateway: Option<Box<GatewayError>>,
+    },
     /// The account must pick one of these roles or scopes.
     Choice {
         reason: &'static str,
@@ -74,6 +80,7 @@ impl Display for Error {
         match self {
             Self::Local(reason) => f.write_str(reason),
             Self::Gateway(error) => error.fmt(f),
+            Self::LoginRefused { .. } => f.write_str("LOGIN_REQUIRED"),
             Self::Choice { reason, .. } | Self::OAuth { reason, code: None } => f.write_str(reason),
             Self::OAuth {
                 reason,
@@ -116,9 +123,22 @@ pub(crate) fn read_opened(file: File, limit: usize) -> Result<Vec<u8>> {
 pub fn failure(error: impl Into<Error>) -> Value {
     let mut choices = None;
     let mut oauth_code = None;
+    let mut refusal = None;
     let reason = match error.into() {
         Error::Gateway(e) => {
             return json!({"ok":false,"error":e.message,"message":e.message,"code":e.code,"data":e.data});
+        }
+        ref error @ Error::LoginRefused {
+            http_status,
+            ref gateway,
+        } => {
+            refusal = Some((
+                http_status,
+                gateway
+                    .as_ref()
+                    .map(|e| json!({"code":e.code,"message":e.message,"data":e.data})),
+            ));
+            error.to_string()
         }
         Error::Choice { reason, roles } => {
             choices = Some(roles);
@@ -138,6 +158,9 @@ pub fn failure(error: impl Into<Error>) -> Value {
             "The output is a folder or device, or a link is in its path. Name a regular file by its real path"
         }
         "OUTPUT_DIRECTORY_MISSING" => "The folder of the output file does not exist",
+        "FOLDER_NOT_SUPPORTED" => {
+            "The system cannot keep this folder in place while it is used, as on some network and USB drives. Nothing in it was opened or saved. Use a folder on a local disk"
+        }
         "FILE_SIZE_MISMATCH" | "FILE_SHA256_MISMATCH" => {
             "The file does not match its announced size or SHA-256. Nothing was saved"
         }
@@ -210,6 +233,10 @@ pub fn failure(error: impl Into<Error>) -> Value {
     if let Some(code) = oauth_code {
         value["oauthError"] = json!(code);
     }
+    if let Some((http_status, gateway)) = refusal {
+        value["httpStatus"] = json!(http_status);
+        value["gatewayError"] = json!(gateway);
+    }
     value
 }
 
@@ -246,6 +273,14 @@ fn errors_display_their_code_and_keep_their_json() {
             },
             "ROLE_SELECTION_REQUIRED",
             "ROLE_SELECTION_REQUIRED",
+        ),
+        (
+            Error::LoginRefused {
+                http_status: 401,
+                gateway: Some(Box::new(gateway())),
+            },
+            "LOGIN_REQUIRED",
+            "LOGIN_REQUIRED",
         ),
         (oauth(None), "LOGIN_DENIED", "LOGIN_DENIED"),
         (

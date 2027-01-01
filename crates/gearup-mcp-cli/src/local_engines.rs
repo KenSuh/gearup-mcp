@@ -141,6 +141,7 @@ pub fn open_input(path: &str, mcp: bool) -> Result<File> {
         match fault {
             Fault::Link => "PATH_OUTSIDE_ROOT",
             Fault::WrongKind => "INVALID_FILE_OR_SIZE",
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
             Fault::Missing | Fault::Failed => "INPUT_OPEN_FAILED",
         }
         .into()
@@ -173,6 +174,7 @@ pub(crate) fn open_output_dir(path: &str, mcp: bool) -> Result<Option<Folder>> {
         Ok(folder) => Ok(Some(folder)),
         Err(Fault::Missing | Fault::WrongKind) => Ok(None),
         Err(Fault::Link) => Err("PATH_OUTSIDE_ROOT".into()),
+        Err(Fault::Unanchored) => Err("FOLDER_NOT_SUPPORTED".into()),
         Err(Fault::Failed) => Err("INVALID_PATH".into()),
     }
 }
@@ -183,6 +185,7 @@ pub(crate) fn create_output_dir(path: &str, mcp: bool) -> Result<Folder> {
     if mcp {
         return Folder::create(&dir).map_err(|fault| match fault {
             Fault::Link => "PATH_OUTSIDE_ROOT".into(),
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED".into(),
             _ => "OUTPUT_DIRECTORY_FAILED".into(),
         });
     }

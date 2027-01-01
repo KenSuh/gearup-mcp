@@ -312,10 +312,25 @@ fn scoped(mut req: RequestBuilder, role: Role, scope: &Scope) -> Result<RequestB
 
 /// The error in a JSON-RPC answer. `http_status` is what the answer came with, if that matters.
 pub(crate) fn rpc_error(rpc: &mut Value, http_status: Option<u16>) -> Option<Error> {
+    gateway_error(rpc, http_status).map(Error::Gateway)
+}
+
+fn gateway_error(rpc: &mut Value, http_status: Option<u16>) -> Option<Box<GatewayError>> {
     let error = rpc.get_mut("error")?.take();
     let mut error: Box<GatewayError> = serde_json::from_value(error).ok()?;
     error.http_status = http_status;
-    Some(Error::Gateway(error))
+    Some(error)
+}
+
+/// The error for a 401 that ends a stored login. It keeps what the gateway answered.
+async fn login_refused(response: Response) -> Error {
+    let http_status = response.status().as_u16();
+    let answer = body(response, ERROR_LIMIT).await.ok();
+    let rpc = answer.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    Error::LoginRefused {
+        http_status,
+        gateway: rpc.and_then(|mut rpc| gateway_error(&mut rpc, Some(http_status))),
+    }
 }
 
 async fn deliver(request: RequestBuilder) -> Result<Response> {
@@ -348,11 +363,18 @@ async fn transmit(request: RequestBuilder, auth: &mut Auth) -> Result<Response> 
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        *login = oauth::renew(login.clone()).await?;
+        *login = match oauth::renew(login.clone()).await {
+            Ok(renewed) => renewed,
+            // There is nothing to renew it with, so the answer of the gateway is the reason.
+            Err(Error::Local(reason)) if reason == "LOGIN_REQUIRED" => {
+                return Err(login_refused(response).await);
+            }
+            Err(error) => return Err(error),
+        };
         deliver(again.bearer_auth(&login.access_token)).await?
     };
     if response.status() == StatusCode::UNAUTHORIZED {
-        return Err("LOGIN_REQUIRED".into());
+        return Err(login_refused(response).await);
     }
     Ok(response)
 }
@@ -532,10 +554,14 @@ pub(crate) async fn rpc(
     if rpc["jsonrpc"] != "2.0" || rpc["id"] != 1 {
         return Err("INVALID_RPC".into());
     }
-    if rpc.get("error").is_some() {
-        return Err(rpc_error(&mut rpc, Some(status)).unwrap_or_else(|| "INVALID_RPC".into()));
+    // An answer has a result or an error. One with both, or with neither, says nothing at all.
+    match (rpc.get("result").is_some(), rpc.get("error").is_some()) {
+        (true, false) => Ok(rpc["result"].take()),
+        (false, true) => {
+            Err(rpc_error(&mut rpc, Some(status)).unwrap_or_else(|| "INVALID_RPC".into()))
+        }
+        _ => Err("INVALID_RPC".into()),
     }
-    Ok(rpc.get_mut("result").ok_or("INVALID_RPC")?.take())
 }
 
 pub(crate) async fn call(

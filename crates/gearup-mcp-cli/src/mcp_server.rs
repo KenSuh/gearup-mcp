@@ -388,6 +388,11 @@ fn tools(pinned: Option<Role>) -> Vec<Tool> {
 /// An error for a request that is not a tool call, which has no result to put it in.
 fn protocol_error(error: Error) -> ErrorData {
     let reason = match error {
+        // A fault of the sign-in and not of the request, as with a refused GEARUP_TOKEN.
+        Error::LoginRefused { .. } | Error::OAuth { .. } => {
+            let reason = error.to_string();
+            return ErrorData::new(ErrorCode::INTERNAL_ERROR, reason, Some(failure(error)));
+        }
         Error::Gateway(e) => {
             let code = match i32::try_from(e.code).map(ErrorCode) {
                 // Clients would take a refused sign-in for a method that does not exist.

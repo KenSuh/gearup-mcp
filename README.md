@@ -100,6 +100,7 @@ cargo run --locked -p gearup-mcp-cli -- logout
 - `--out <file>` saves the file in an answer after its size and SHA-256 match, and prints only its description. Otherwise nothing is written and a file that is already there stays. The output must be a new name or a regular file in a folder that exists. This is checked before the action runs, and the folder stays open until the file is saved in it.
 - `--attach <dot.path>=<file>` puts a local file of up to 5 MiB into the input and can be repeated. A number in the path is a place in a list. The type comes from the first bytes of the file. `byteSize` and `sha256` are left out where the schema of the action does not allow them. `allOf`, `anyOf`, `oneOf` and references within the schema are followed.
 - No part of either path may be a symbolic link, with or without `GEARUP_FILE_ROOT`. This includes links of the system: on macOS write `/private/tmp/a.pdf` and not `/tmp/a.pdf`. With `GEARUP_FILE_ROOT` set, both are relative to it.
+- Files are only opened and saved in a folder that the system can hold in place meanwhile. Otherwise the command fails with `FOLDER_NOT_SUPPORTED` and touches nothing there. This is so on Linux without `/proc`, and on macOS for volumes without `/.vol`, as some network and USB drives are. Use a folder on a local disk.
 - A command uses the session and login that it read at its start for everything it does.
 - `editor open --open` opens the editor in a browser if its address is on the very origin of the server. MCP tools cannot do that.
 

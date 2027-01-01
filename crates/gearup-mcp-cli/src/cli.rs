@@ -558,45 +558,64 @@ mod tests {
         let sha256 = format!("{:x}", Sha256::digest(document.to_string()));
         let session = json!({"server":server,"loginId":account,"role":"demand","scope":{},
             "manifest":{"sha256":sha256,"document":document}});
+        save(dir, "session.json", &session);
+        store_login(dir, account, server);
+    }
+
+    fn store_login(dir: &Path, account: &str, server: &str) {
         let login = json!({"loginId":account,"server":server,"origin":server,
             "tokenEndpoint":format!("{server}/token"),"clientId":"c",
             "accessToken":format!("token-of-{account}"),"expiresAtEpochSecs":32_503_680_000_u64});
-        for (name, content) in [("session.json", session), ("credentials.json", login)] {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.join(name);
-            fs::write(&path, content.to_string()).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        save(dir, "credentials.json", &login);
+    }
+
+    fn save(dir: &Path, name: &str, content: &Value) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, content.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The variables are those of the process, so a test that needs its own runs itself again. This
+    /// does so and returns `None`, or returns the folder for the files if it is that second run.
+    fn isolated(name: &str) -> Option<PathBuf> {
+        if let Some(dir) = env::var_os("GEARUP_TEST_SNAPSHOT") {
+            return Some(dir.into());
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("GEARUP_TEST_SNAPSHOT", &dir)
+            .env("GEARUP_SESSION_FILE", dir.join("session.json"))
+            // No browser is found here, so opening one fails after the address was accepted.
+            .env("PATH", &dir)
+            .env_remove("GEARUP_CREDENTIALS_FILE")
+            .env_remove("GEARUP_FILE_ROOT")
+            .env_remove("GEARUP_SERVER")
+            .env_remove("GEARUP_TOKEN")
+            .env_remove("GEARUP_TOKEN_ORIGIN")
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && told.contains("1 passed"),
+            "{told}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
+    fn check(report: &Value, id: &str) -> Value {
+        let checks = report["checks"].as_array().unwrap();
+        checks.iter().find(|c| c["id"] == id).unwrap().clone()
     }
 
     /// Another account signs in at another server right after the command has read the files. What
-    /// the command does then still has to belong to the first account as a whole. The variables are
-    /// those of the process, so the test runs itself again.
+    /// the command does then still has to belong to the first account as a whole.
     #[test]
     fn a_command_reads_the_sign_in_only_once() {
-        const NAME: &str = "cli::tests::a_command_reads_the_sign_in_only_once";
-        let Some(dir) = env::var_os("GEARUP_TEST_SNAPSHOT").map(PathBuf::from) else {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path().canonicalize().unwrap();
-            let output = std::process::Command::new(env::current_exe().unwrap())
-                .args(["--exact", NAME])
-                .env("GEARUP_TEST_SNAPSHOT", &dir)
-                .env("GEARUP_SESSION_FILE", dir.join("session.json"))
-                // No browser is found here, so opening one fails after the address was accepted.
-                .env("PATH", &dir)
-                .env_remove("GEARUP_CREDENTIALS_FILE")
-                .env_remove("GEARUP_FILE_ROOT")
-                .env_remove("GEARUP_SERVER")
-                .env_remove("GEARUP_TOKEN")
-                .env_remove("GEARUP_TOKEN_ORIGIN")
-                .output()
-                .unwrap();
-            let told = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && told.contains("1 passed"),
-                "{told}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let Some(dir) = isolated("cli::tests::a_command_reads_the_sign_in_only_once") else {
             return;
         };
         let (first, asked) = gateway();
@@ -647,10 +666,7 @@ mod tests {
         assert_eq!(run(&editor).0["error"], "BROWSER_OPEN_FAILED");
 
         let (report, _) = run(&["doctor"]);
-        let check = |id: &str| {
-            let checks = report["checks"].as_array().unwrap();
-            checks.iter().find(|c| c["id"] == id).unwrap().clone()
-        };
+        let check = |id: &str| check(&report, id);
         for id in ["credentials", "token", "session", "remote"] {
             assert_eq!(check(id)["status"], "pass", "{report}");
         }
@@ -658,5 +674,41 @@ mod tests {
         assert_eq!(check("session")["details"]["server"], first);
         assert_eq!(check("remote")["details"]["server"], first);
         assert_eq!(check("remote")["details"]["activeRole"], "demand");
+    }
+
+    /// The session file cannot be read, and another account signs in right after that was found.
+    /// The report is still about the login that was read before, and no other one is read.
+    #[test]
+    fn doctor_keeps_the_login_when_the_session_cannot_be_read() {
+        const NAME: &str = "cli::tests::doctor_keeps_the_login_when_the_session_cannot_be_read";
+        let Some(dir) = isolated(NAME) else {
+            return;
+        };
+        let (first, asked) = gateway();
+        let (second, wrongly_asked) = gateway();
+        store_login(&dir, "first", &first);
+        fs::create_dir(dir.join("session.json")).unwrap();
+        let (reads, read) = channel();
+        let (to, server) = (dir.clone(), second);
+        AFTER_READ.set(Some(Box::new(move || {
+            store_login(&to, "second", &server);
+            reads.send(()).unwrap();
+        })));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let report = runtime.block_on(doctor::run(Some(&first), false)).unwrap();
+        AFTER_READ.set(None);
+        assert_eq!(read.iter().count(), 1, "{report}");
+        for id in ["credentials", "token", "remote"] {
+            assert_eq!(check(&report, id)["status"], "pass", "{report}");
+        }
+        assert_eq!(check(&report, "token")["details"]["origin"], first);
+        assert_eq!(check(&report, "session")["status"], "fail");
+        assert_eq!(check(&report, "session")["summary"], "SESSION_UNAVAILABLE");
+        let request = asked.try_recv().expect("the first server is asked");
+        assert!(request.contains("authorization: bearer token-of-first"));
+        assert!(asked.try_recv().is_err() && wrongly_asked.try_recv().is_err());
     }
 }

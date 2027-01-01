@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Error, Result,
     credentials::{self, Credentials, Stored, missing},
     read_file,
     registry_sync::Manifest,
@@ -343,6 +343,13 @@ pub(crate) struct Snapshot {
     login: Stored,
 }
 
+/// Why there is no snapshot, and the login that was read before the session file failed. Whoever can
+/// do something with the login alone uses this one and never reads another.
+pub(crate) struct Unread {
+    pub(crate) error: Error,
+    pub(crate) login: Stored,
+}
+
 /// Names the sign-in in `login`. A renewal keeps it, so new tokens alone change nothing here.
 fn login_id(login: &Stored) -> Option<&str> {
     Some(&login.as_ref().ok()?.as_ref()?.login_id)
@@ -382,6 +389,11 @@ enum SessionFile {
 
 impl Snapshot {
     pub(crate) fn read() -> Result<Self> {
+        Self::read_or_login().map_err(|unread| unread.error)
+    }
+
+    /// Like `read`, and keeps the login if only the session file cannot be read.
+    pub(crate) fn read_or_login() -> std::result::Result<Self, Box<Unread>> {
         let snapshot = Self::read_from(SessionFile::read, Credentials::load);
         #[cfg(test)]
         AFTER_READ.with_borrow_mut(|after| {
@@ -402,10 +414,18 @@ impl Snapshot {
     fn read_from(
         file: impl Fn() -> Result<SessionFile>,
         mut login: impl FnMut() -> Stored,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Box<Unread>> {
         let mut before = login();
         loop {
-            let file = file()?;
+            let file = match file() {
+                Ok(file) => file,
+                Err(error) => {
+                    return Err(Box::new(Unread {
+                        error,
+                        login: before,
+                    }));
+                }
+            };
             let after = login();
             if login_id(&before) == login_id(&after) {
                 return Ok(Self { file, login: after });
@@ -682,9 +702,31 @@ mod tests {
                 || Ok(bytes(files.borrow_mut().next().unwrap())),
                 || login(logins.next().unwrap()),
             )
+            .ok()
             .unwrap();
             assert_eq!(login_id(&snapshot.login), Some(expected.0));
             assert!(snapshot.file == bytes(expected.1));
+            assert!(logins.next().is_none() && files.borrow_mut().next().is_none());
+        }
+        // A session file that cannot be read ends it with the login that was read last, and no
+        // login is read after that.
+        for (logins, files, expected) in [
+            (vec!["a"], vec![None], "a"),
+            (vec!["a", "b"], vec![Some("a"), None], "b"),
+        ] {
+            let files = std::cell::RefCell::new(files.into_iter());
+            let mut logins = logins.into_iter();
+            let unread = Snapshot::read_from(
+                || {
+                    let file = files.borrow_mut().next().unwrap();
+                    Ok(bytes(file.ok_or("SESSION_UNAVAILABLE")?))
+                },
+                || login(logins.next().expect("no other login is read")),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(unread.error.to_string(), "SESSION_UNAVAILABLE");
+            assert_eq!(login_id(&unread.login), Some(expected));
             assert!(logins.next().is_none() && files.borrow_mut().next().is_none());
         }
     }

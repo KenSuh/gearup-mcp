@@ -2358,6 +2358,59 @@ fn a_refused_list_is_not_an_empty_list() {
     }
 }
 
+/// Guard of R1-C4. An accepted answer has either a result or an error. One with both is broken, and
+/// its code for a missing method must not turn it into an empty list.
+#[test]
+fn a_list_with_a_result_and_an_error_is_refused() {
+    let lists = [
+        ("resources/list", "resources"),
+        ("resources/templates/list", "resourceTemplates"),
+        ("prompts/list", "prompts"),
+    ];
+    let missing = json!({"code":-32601,"message":"GATEWAY_WORDS"});
+    for (result, error) in [
+        (Some(json!({})), Some(missing.clone())),
+        (Some(Value::Null), Some(missing)),
+        (Some(json!({})), Some(Value::Null)),
+        (None, Some(Value::Null)),
+        (None, None),
+    ] {
+        for stream in [false, true] {
+            let tmp = tempdir().unwrap();
+            let dir = tmp.path();
+            let answer = |(_, key): &(&str, &str)| {
+                let mut answer = json!({"jsonrpc":"2.0","id":1});
+                if let Some(result) = &result {
+                    answer["result"] = result.clone();
+                    if result.is_object() {
+                        answer["result"][key] = json!([]);
+                    }
+                }
+                if let Some(error) = &error {
+                    answer["error"] = error.clone();
+                }
+                if stream {
+                    ("text/event-stream", format!("data: {answer}\n\n"))
+                } else {
+                    ("application/json", answer.to_string())
+                }
+            };
+            let (server, worker) = mock(lists.iter().map(answer).collect());
+            fs::write(dir.join("m.json"), manifest(vec![]).to_string()).unwrap();
+            let sync = ["sync", "--server", &server, "--manifest-file", "m.json"];
+            run(dir, &sync, 0);
+            let requests = lists.iter().map(|(method, _)| (*method, json!({})));
+            let replies = stdio_requests(&mut gearup(dir), requests.collect());
+            for reply in &replies[1..] {
+                assert!(reply["result"].is_null(), "{result:?} {error:?} {reply}");
+                assert_eq!(reply["error"]["code"], -32603, "{reply}");
+                assert_eq!(reply["error"]["message"], "INVALID_RPC");
+            }
+            assert_eq!(worker.join().unwrap().len(), lists.len());
+        }
+    }
+}
+
 #[test]
 fn resources_and_prompts_need_a_session_of_the_same_role() {
     let all = || {

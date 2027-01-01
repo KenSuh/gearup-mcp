@@ -60,6 +60,8 @@ struct Gateway {
     rotates: bool,
     /// Turns every token down.
     locked_out: bool,
+    /// The JSON-RPC code of the answer to a token that is turned down.
+    refusal: i32,
     /// Refuses every refresh token.
     refuses_renewal: bool,
     roles: Value,
@@ -135,7 +137,7 @@ impl Gateway {
             .any(|token| request.bears(token));
         if self.locked_out || !accepted {
             let error = json!({"jsonrpc":"2.0","id":null,
-                "error":{"code":-32001,"message":"MCP_UNAUTHENTICATED"}});
+                "error":{"code":self.refusal,"message":"MCP_UNAUTHENTICATED"}});
             return (401, error.to_string());
         }
         let reply = match line.as_str() {
@@ -213,6 +215,7 @@ impl Mock {
             token_fault: None,
             rotates: true,
             locked_out: false,
+            refusal: -32001,
             refuses_renewal: false,
             roles: json!([demand()]),
             default_role: Value::Null,
@@ -373,6 +376,16 @@ impl Cli {
     }
 
     fn mcp(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let call = |(name, args): &(&str, Value)| {
+            let params = json!({"name":name,"arguments":args});
+            ("tools/call", params)
+        };
+        let replies = self.requests(&calls.iter().map(call).collect::<Vec<_>>());
+        let content = |reply: &Value| reply["result"]["structuredContent"].clone();
+        replies.iter().map(content).collect()
+    }
+
+    fn requests(&self, requests: &[(&str, Value)]) -> Vec<Value> {
         let mut child = self
             .command()
             .arg("mcp")
@@ -388,20 +401,18 @@ impl Cli {
         output.next().unwrap().unwrap();
         let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         writeln!(input, "{ready}").unwrap();
-        // All calls are sent before any answer is read, so the server handles them together.
-        for (id, (name, args)) in calls.iter().enumerate() {
-            let call = json!({"jsonrpc":"2.0","id":id + 1,"method":"tools/call",
-                "params":{"name":name,"arguments":args}});
-            writeln!(input, "{call}").unwrap();
+        // All of them are sent before any answer is read, so the server handles them together.
+        for (id, (method, params)) in requests.iter().enumerate() {
+            let request = json!({"jsonrpc":"2.0","id":id + 1,"method":method,"params":params});
+            writeln!(input, "{request}").unwrap();
         }
-        let mut replies: Vec<Value> = (0..calls.len())
+        let mut replies: Vec<Value> = (0..requests.len())
             .map(|_| serde_json::from_str(&output.next().unwrap().unwrap()).unwrap())
             .collect();
         replies.sort_by_key(|reply| reply["id"].as_u64());
         child.kill().unwrap();
         child.wait().unwrap();
-        let content = |reply: &Value| reply["result"]["structuredContent"].clone();
-        replies.iter().map(content).collect()
+        replies
     }
 }
 
@@ -881,6 +892,77 @@ fn a_login_that_cannot_be_renewed_ends_without_a_loop() {
         mock.set(|gateway| gateway.locked_out = true);
         assert_eq!(taxonomy(&cli, 1)["error"], "LOGIN_REQUIRED");
         assert_eq!(mock.lines(), lines);
+    }
+}
+
+/// Guard of R1-C4. A stored login that the gateway turns down for good is a fault, also if the
+/// answer has the code for a method that does not exist. It is neither an empty list nor the fault
+/// of the request.
+#[test]
+fn a_list_refused_after_a_renewal_keeps_the_answer_of_the_gateway() {
+    type Change = fn(&Cli, &Mock);
+    let cases: [(Change, &[&str], bool); 4] = [
+        (
+            |cli, mock| {
+                cli.edit_credentials("expiresAtEpochSecs", json!(u64::MAX));
+                mock.set(|gateway| gateway.locked_out = true);
+            },
+            &[CALL, TOKEN, CALL],
+            true,
+        ),
+        (
+            |cli, mock| {
+                cli.edit_credentials("expiresAtEpochSecs", json!(EXPIRED));
+                mock.set(|gateway| gateway.locked_out = true);
+            },
+            &[TOKEN, CALL],
+            true,
+        ),
+        (
+            |cli, mock| {
+                cli.edit_credentials("refreshToken", Value::Null);
+                mock.set(|gateway| gateway.locked_out = true);
+            },
+            &[CALL],
+            true,
+        ),
+        // The last word is that of the token endpoint.
+        (
+            |_, mock| {
+                mock.set(|gateway| (gateway.locked_out, gateway.refuses_renewal) = (true, true));
+            },
+            &[CALL, TOKEN],
+            false,
+        ),
+    ];
+    for (change, lines, answered) in cases {
+        for code in [-32601, -32001] {
+            for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+                let mock = Mock::new();
+                let cli = Cli::new();
+                cli.signed_in(&mock);
+                mock.set(|gateway| gateway.refusal = code);
+                change(&cli, &mock);
+                let reply = cli.requests(&[(method, json!({}))]).remove(0);
+                assert_eq!(mock.lines(), lines);
+                assert!(reply["result"].is_null(), "{method} {reply}");
+                let error = &reply["error"];
+                assert_eq!(error["code"], -32603, "{method} {reply}");
+                assert_eq!(error["data"]["error"], "LOGIN_REQUIRED");
+                let detail = error["data"]["detail"].as_str().unwrap();
+                assert!(detail.contains("gearup login"));
+                if answered {
+                    assert_eq!(error["message"], "LOGIN_REQUIRED");
+                    assert_eq!(error["data"]["httpStatus"], 401);
+                    let told = &error["data"]["gatewayError"];
+                    assert_eq!(told["code"], code);
+                    assert_eq!(told["message"], "MCP_UNAUTHENTICATED");
+                } else {
+                    assert_eq!(error["data"]["oauthError"], "invalid_grant");
+                }
+                assert!(!reply.to_string().contains("-secret-"));
+            }
+        }
     }
 }
 

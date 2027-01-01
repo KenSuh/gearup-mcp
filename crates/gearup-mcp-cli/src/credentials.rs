@@ -136,8 +136,8 @@ pub(crate) async fn lock() -> Result<Lock> {
 }
 
 impl Credentials {
-    /// Reads the file. Only a `Snapshot` and a renewal do this. A request gets its login from the
-    /// snapshot, so it cannot pick up one that another account stored in the meantime.
+    /// Reads the file. Only a `Snapshot` and a renewal do this. Everything else gets its login from
+    /// the snapshot, so it cannot pick up one that another account stored in the meantime.
     pub(crate) fn load() -> Stored {
         let path = path()?;
         match path.try_exists() {

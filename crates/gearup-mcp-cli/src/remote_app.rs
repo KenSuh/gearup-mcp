@@ -281,6 +281,7 @@ async fn download(
 fn refused(fault: Fault, failed: &'static str) -> &'static str {
     match fault {
         Fault::Link => "PATH_OUTSIDE_ROOT",
+        Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
         _ => failed,
     }
 }
@@ -340,6 +341,7 @@ async fn inspect(folder: Option<&Folder>, name: &OsStr, sha256: &str) -> Result<
     let mut file = match folder.map(|folder| folder.open_file(name)) {
         Some(Ok(file)) => file,
         None | Some(Err(Fault::Missing)) => return Ok(LocalFile::Missing),
+        Some(Err(Fault::Unanchored)) => return Err("FOLDER_NOT_SUPPORTED".into()),
         Some(Err(Fault::Failed)) => return Err("INPUT_READ_FAILED".into()),
         Some(Err(Fault::Link | Fault::WrongKind)) => return Ok(LocalFile::Different),
     };

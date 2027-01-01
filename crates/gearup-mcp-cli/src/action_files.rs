@@ -88,6 +88,7 @@ impl Output {
         let folder = Folder::open(parent).map_err(|fault| match fault {
             Fault::Link => link_refused("OUTPUT_PATH_REFUSED"),
             Fault::Missing | Fault::WrongKind => "OUTPUT_DIRECTORY_MISSING",
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
             Fault::Failed => "OUTPUT_PATH_REFUSED",
         })?;
         let output = Self {
@@ -105,6 +106,7 @@ impl Output {
         match fault {
             Fault::Link => link_refused("OUTPUT_PATH_REFUSED"),
             Fault::WrongKind => "OUTPUT_PATH_REFUSED",
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
             Fault::Missing | Fault::Failed => failed,
         }
     }
@@ -251,17 +253,19 @@ const METADATA: [&str; 2] = ["byteSize", "sha256"];
 /// schema refuses the input either way or cannot be followed.
 fn unwanted_metadata(schema: &Value, input: &Value, path: &[&str]) -> &'static [&'static str] {
     const CHOICES: [&[&str]; 3] = [&[], &["sha256"], &["byteSize"]];
-    CHOICES
+    let verdicts = CHOICES.map(|omitted| {
+        let fit = Fit {
+            root: schema,
+            omitted,
+            left: Cell::new(MAX_SCHEMA_STEPS),
+        };
+        fit.judge(schema, input, Some(path), &mut vec![], 0)
+    });
+    // What may fit two branches of a `oneOf` is only taken if nothing else is better.
+    [Verdict::Maybe, Verdict::Doubtful]
         .into_iter()
-        .find(|omitted| {
-            let fit = Fit {
-                root: schema,
-                omitted,
-                left: Cell::new(MAX_SCHEMA_STEPS),
-            };
-            fit.accepts(schema, input, path, &mut vec![], 0)
-        })
-        .unwrap_or(&METADATA)
+        .find_map(|least| verdicts.iter().position(|verdict| *verdict >= least))
+        .map_or(&METADATA, |i| CHOICES[i])
 }
 
 /// How many schemas may be inside each other, also through references.
@@ -269,8 +273,80 @@ const MAX_SCHEMA_DEPTH: usize = 64;
 /// References can name the same schema again and again without a cycle, so the work has a limit too.
 const MAX_SCHEMA_STEPS: usize = 10_000;
 
+/// The keywords that `Fit` reads, and those that refuse nothing.
+const KNOWN_KEYWORDS: [&str; 24] = [
+    "$comment",
+    "$defs",
+    "$id",
+    "$ref",
+    "$schema",
+    "additionalProperties",
+    "allOf",
+    "anyOf",
+    "const",
+    "default",
+    "definitions",
+    "deprecated",
+    "description",
+    "enum",
+    "examples",
+    "items",
+    "not",
+    "oneOf",
+    "prefixItems",
+    "properties",
+    "readOnly",
+    "required",
+    "title",
+    "type",
+];
+
+/// What a schema says about a value, from worst to best. All of several schemas say what the worst
+/// one says, and any of them what the best one says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    /// It refuses the value.
+    No,
+    /// It cannot be followed, so it does not count as fitting.
+    Lost,
+    /// The value may fit more than one branch of a `oneOf`.
+    Doubtful,
+    /// Nothing that was read refuses the value, but there is something that was not read.
+    Maybe,
+    Yes,
+}
+
+impl Verdict {
+    /// What `not` makes of it.
+    fn negated(self) -> Self {
+        match self {
+            Self::No => Self::Yes,
+            Self::Yes => Self::No,
+            other => other,
+        }
+    }
+
+    /// What `oneOf` makes of its branches: exactly one has to fit.
+    fn exactly_one(branches: &[Self]) -> Self {
+        let count = |verdict| branches.iter().filter(|branch| **branch == verdict).count();
+        let sure = count(Self::Yes);
+        let possible = sure + count(Self::Maybe) + count(Self::Doubtful);
+        if sure > 1 {
+            Self::No
+        } else if count(Self::Lost) > 0 {
+            // It may be a second one that fits.
+            Self::Lost
+        } else if possible > 1 {
+            Self::Doubtful
+        } else {
+            // The only one that can fit, if there is one.
+            branches.iter().copied().max().unwrap_or(Self::No)
+        }
+    }
+}
+
 /// Looks at the parts of a JSON Schema that decide on the keys of one object in an input. It is not
-/// a validator: the gateway checks the values. What it cannot follow does not fit.
+/// a validator: limits such as `pattern` are left to the gateway and only make the verdict unsure.
 struct Fit<'a> {
     root: &'a Value,
     omitted: &'a [&'a str],
@@ -278,123 +354,153 @@ struct Fit<'a> {
 }
 
 impl<'a> Fit<'a> {
-    /// Whether `schema` accepts `value`, which has the file at `path`. `refs` are the references
-    /// that led to this schema for the same value, so meeting one again is a cycle.
-    fn accepts(
+    /// What `schema` says about `value`. `path` leads from there to the file, and is `None` beside it
+    /// and for what is in it. `refs` are the references that led to this schema for the same value,
+    /// so meeting one again is a cycle.
+    fn judge(
         &self,
         schema: &'a Value,
         value: &Value,
-        path: &[&str],
+        path: Option<&[&str]>,
         refs: &mut Vec<&'a str>,
         depth: usize,
-    ) -> bool {
+    ) -> Verdict {
         let Some(left) = self.left.get().checked_sub(1) else {
-            return false;
+            return Verdict::Lost;
         };
         self.left.set(left);
         if depth > MAX_SCHEMA_DEPTH {
-            return false;
+            return Verdict::Lost;
         }
-        let Some(rules) = schema.as_object() else {
-            return !forbids(schema);
+        let rules = match schema {
+            Value::Object(rules) => rules,
+            Value::Bool(true) => return Verdict::Yes,
+            Value::Bool(false) => return Verdict::No,
+            _ => return Verdict::Maybe,
         };
-        let kind = if value.is_array() { "array" } else { "object" };
         let fits_type = match rules.get("type") {
-            Some(Value::String(name)) => name == kind,
-            Some(Value::Array(names)) => names.iter().any(|name| name == kind),
+            Some(Value::String(name)) => has_type(value, name),
+            Some(Value::Array(names)) => names
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| has_type(value, name)),
             _ => true,
         };
-        if !fits_type {
-            return false;
+        if !fits_type || !fits_constant(schema, value) {
+            return Verdict::No;
         }
+        let all_known = rules
+            .keys()
+            .all(|key| KNOWN_KEYWORDS.contains(&key.as_str()));
+        let mut verdict = if all_known {
+            Verdict::Yes
+        } else {
+            Verdict::Maybe
+        };
         if let Some(Value::String(pointer)) = rules.get("$ref") {
-            let Some(target) = self
+            let target = self
                 .resolve(pointer)
-                .filter(|_| !refs.contains(&&**pointer))
-            else {
-                return false;
-            };
-            refs.push(pointer);
-            let fits = self.accepts(target, value, path, refs, depth + 1);
-            refs.pop();
-            if !fits {
-                return false;
-            }
+                .filter(|_| !refs.contains(&&**pointer));
+            verdict = verdict.min(match target {
+                Some(target) => {
+                    refs.push(pointer);
+                    let verdict = self.judge(target, value, path, refs, depth + 1);
+                    refs.pop();
+                    verdict
+                }
+                None => Verdict::Lost,
+            });
         }
-        let branches = |key: &str| rules.get(key).and_then(Value::as_array);
+        let mut branches = |key: &str| -> Option<Vec<Verdict>> {
+            let branches = rules.get(key)?.as_array()?.iter();
+            let judged = branches.map(|schema| self.judge(schema, value, path, refs, depth + 1));
+            Some(judged.collect())
+        };
         // Every branch has to agree.
-        if let Some(all) = branches("allOf")
-            && !all
-                .iter()
-                .all(|schema| self.accepts(schema, value, path, refs, depth + 1))
-        {
-            return false;
+        if let Some(all) = branches("allOf") {
+            verdict = all.into_iter().fold(verdict, Verdict::min);
         }
-        // One branch has to accept the whole object. Two that each accept a part are not enough.
-        for any in ["anyOf", "oneOf"].into_iter().filter_map(branches) {
-            if !any
-                .iter()
-                .any(|schema| self.accepts(schema, value, path, refs, depth + 1))
-            {
-                return false;
+        // One branch has to accept the whole value. Two that each accept a part are not enough.
+        if let Some(any) = branches("anyOf") {
+            verdict = verdict.min(any.into_iter().max().unwrap_or(Verdict::No));
+        }
+        if let Some(one) = branches("oneOf") {
+            verdict = verdict.min(Verdict::exactly_one(&one));
+        }
+        if let Some(not) = rules.get("not") {
+            let refused = self.judge(not, value, path, refs, depth + 1);
+            verdict = verdict.min(refused.negated());
+        }
+        verdict.min(match (value, path) {
+            (Value::Object(fields), Some(path)) => self.judge_fields(rules, fields, path, depth),
+            (Value::Array(items), Some([part, rest @ ..])) => {
+                let item = index(part).and_then(|i| Some((i, items.get(i)?)));
+                let rule = item.and_then(|(i, _)| {
+                    let first = rules.get("prefixItems").and_then(|list| list.get(i));
+                    first.or_else(|| rules.get("items"))
+                });
+                match (item, rule) {
+                    (Some((_, item)), Some(rule)) => self
+                        .judge(rule, item, Some(rest), &mut vec![], depth + 1)
+                        .min(Verdict::Maybe),
+                    _ => Verdict::Maybe,
+                }
             }
-        }
-        match value {
-            Value::Object(fields) => self.accepts_fields(rules, fields, path, depth),
-            Value::Array(items) => {
-                let Some((i, rest)) = path.split_first().and_then(|(p, r)| Some((index(p)?, r)))
-                else {
-                    return true;
-                };
-                let rule = match rules.get("prefixItems").and_then(|list| list.get(i)) {
-                    None => rules.get("items"),
-                    found => found,
-                };
-                rule.is_none_or(|rule| self.accepts(rule, &items[i], rest, &mut vec![], depth + 1))
-            }
-            _ => true,
-        }
+            // What is in there has nothing to do with the file.
+            (Value::Object(_) | Value::Array(_), _) => Verdict::Maybe,
+            _ => Verdict::Yes,
+        })
     }
 
-    fn accepts_fields(
+    fn judge_fields(
         &self,
         rules: &'a Map<String, Value>,
         fields: &Map<String, Value>,
         path: &[&str],
         depth: usize,
-    ) -> bool {
-        let omitted = |key: &str| path.is_empty() && self.omitted.contains(&key);
+    ) -> Verdict {
+        let in_file = path.is_empty();
+        let omitted = |key: &str| in_file && self.omitted.contains(&key);
         // Further up, something that is still missing may be the next attachment.
-        if path.is_empty()
+        let mut verdict = if in_file {
+            Verdict::Yes
+        } else {
+            Verdict::Maybe
+        };
+        if in_file
             && let Some(required) = rules.get("required").and_then(Value::as_array)
             && !required
                 .iter()
                 .filter_map(Value::as_str)
                 .all(|key| fields.contains_key(key) && !omitted(key))
         {
-            return false;
+            return Verdict::No;
         }
-        let additional = rules.get("additionalProperties");
-        fields
-            .iter()
-            .filter(|(key, _)| !omitted(key))
-            .all(|(key, value)| {
-                let next = path.first().is_some_and(|part| part == key);
-                let rule = match rules.get("properties").and_then(|known| known.get(key)) {
-                    // Patterns are not read, so they only speak for keys that nothing is decided about.
-                    None if additional.is_some_and(forbids) => {
-                        let decides = next || (path.is_empty() && METADATA.contains(&key.as_str()));
-                        return !decides && rules.contains_key("patternProperties");
+        for (key, value) in fields.iter().filter(|(key, _)| !omitted(key)) {
+            let next = match path {
+                [part, rest @ ..] if part == key => Some(rest),
+                _ => None,
+            };
+            let known = rules.get("properties").and_then(|known| known.get(key));
+            let found = known
+                .or_else(|| rules.get("additionalProperties"))
+                .map_or(Verdict::Yes, |rule| {
+                    self.judge(rule, value, next, &mut vec![], depth + 1)
+                });
+            // Patterns are not read, so they only speak for keys that nothing is decided about.
+            let pattern = known.is_none() && rules.contains_key("patternProperties");
+            verdict = verdict.min(match found {
+                Verdict::No if pattern => {
+                    if next.is_some() || (in_file && METADATA.contains(&key.as_str())) {
+                        Verdict::Lost
+                    } else {
+                        Verdict::Maybe
                     }
-                    None => additional,
-                    known => known,
-                };
-                rule.is_none_or(|rule| {
-                    !forbids(rule)
-                        && fits_constant(rule, value)
-                        && (!next || self.accepts(rule, value, &path[1..], &mut vec![], depth + 1))
-                })
-            })
+                }
+                found => found,
+            });
+        }
+        verdict
     }
 
     /// Follows a reference within the schema. Others are unknown here.
@@ -403,9 +509,22 @@ impl<'a> Fit<'a> {
     }
 }
 
-/// A schema that nothing fits: `false`, or the `{"not":{}}` that some generators write for it.
-fn forbids(schema: &Value) -> bool {
-    *schema == false || schema["not"] == json!({}) || schema["not"] == true
+/// Whether the value has this type of JSON Schema. A whole number may be written as 1.0.
+fn has_type(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Null => name == "null",
+        Value::Bool(_) => name == "boolean",
+        Value::Number(number) => {
+            name == "number"
+                || (name == "integer"
+                    && (number.is_i64()
+                        || number.is_u64()
+                        || number.as_f64().is_some_and(|number| number.fract() == 0.0)))
+        }
+        Value::String(_) => name == "string",
+        Value::Array(_) => name == "array",
+        Value::Object(_) => name == "object",
+    }
 }
 
 /// Tells the branches of a union apart by a field with a fixed value.
@@ -422,6 +541,7 @@ fn read_attachment(file: &str) -> Result<(String, Vec<u8>)> {
     let opened = safe_file::open_file(&path).map_err(|fault| match fault {
         Fault::Link => link_refused("ATTACHMENT_REFUSED"),
         Fault::WrongKind => "ATTACHMENT_REFUSED",
+        Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
         Fault::Missing | Fault::Failed => "INPUT_OPEN_FAILED",
     })?;
     let size = opened.metadata().map_err(|_| "INPUT_OPEN_FAILED")?.len();
@@ -644,6 +764,90 @@ mod tests {
         }
         let branch = |kind: &str, file: Value| json!({"properties":{"kind":{"const":kind},"file":file},"additionalProperties":false});
         let schema = json!({"oneOf":[branch("a", closed(&BOTH)), branch("b", closed(&[]))]});
+        assert_eq!(kept(&schema, json!({"kind":"a"}), &["file"]), BOTH);
+        assert_eq!(kept(&schema, json!({"kind":"b"}), &["file"]), NONE);
+    }
+
+    #[test]
+    fn one_of_takes_exactly_one_branch() {
+        let needs = json!({"required":["sha256"]});
+        let object = json!({"type":"object"});
+        for (one, expected) in [
+            // With the digest both branches fit, and without it only the first one does.
+            (json!([object, needs]), &["byteSize"][..]),
+            (json!([needs, object]), &["byteSize"]),
+            (json!([closed(&["byteSize"]), closed(&BOTH)]), &BOTH),
+            (json!([object, {"$ref":"#/$defs/needs"}]), &["byteSize"]),
+            (json!([object, {"oneOf":[needs, false]}]), &["byteSize"]),
+            (json!([object, {"not":needs}]), &["sha256", "byteSize"]),
+            (json!([object, object]), &NONE),
+            (json!([object, false]), &BOTH),
+            (json!([]), &NONE),
+            // A branch that is not read to its end may be a second one that fits.
+            (json!([{"minProperties":1}, needs]), &["byteSize"]),
+            (json!([{"minProperties":1}, {"maxProperties":1}]), &BOTH),
+            (json!([object, {"$ref":"#/$defs/missing"}]), &NONE),
+        ] {
+            let schema = json!({"properties":{"file":{"oneOf":one}},"$defs":{"needs":needs}});
+            let mut kept = kept(&schema, json!({}), &["file"]);
+            let mut expected = expected.to_vec();
+            kept.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(kept, expected, "{one}");
+        }
+        // The same holds further up, where another attachment can still tell the branches apart.
+        let input = |file: &Value| json!({"properties":{"file":file}});
+        let schema = json!({"oneOf":[input(&object), input(&needs)]});
+        assert_eq!(kept(&schema, json!({}), &["file"]), ["byteSize"]);
+        let either = |key: &str| json!({"properties":{"file":closed(&BOTH),key:{}},"additionalProperties":false});
+        let schema = json!({"oneOf":[either("a"), either("b")]});
+        assert_eq!(kept(&schema, json!({}), &["file"]), BOTH);
+    }
+
+    /// The schema of the digest itself can refuse it in every way that a schema can.
+    #[test]
+    fn a_plain_value_is_judged_by_its_whole_schema() {
+        const SIZE: [&str; 1] = ["byteSize"];
+        for (digest, expected) in [
+            (json!({"$ref":"#/$defs/no"}), &SIZE[..]),
+            (json!({"$ref":"#/$defs/chain"}), &SIZE),
+            (json!({"$ref":"#/$defs/cycle"}), &SIZE),
+            (json!({"$ref":"#/$defs/missing"}), &SIZE),
+            (json!({"allOf":[{}, false]}), &SIZE),
+            (json!({"allOf":[{}, {"$ref":"#/$defs/no"}]}), &SIZE),
+            (json!({"anyOf":[false, {"type":"null"}]}), &SIZE),
+            (json!({"oneOf":[{}, {"type":"string"}]}), &SIZE),
+            (json!({"not":{"type":"string"}}), &SIZE),
+            (json!({"type":["integer", "null"]}), &SIZE),
+            (json!({"const":"1"}), &SIZE),
+            (json!({"$ref":"#/$defs/yes"}), &BOTH),
+            (json!({"anyOf":[false, {"type":"string"}]}), &BOTH),
+            (
+                json!({"oneOf":[{"type":"integer"}, {"type":"string"}]}),
+                &BOTH,
+            ),
+            (json!({"type":"string","pattern":"^[0-9a-f]+$"}), &BOTH),
+        ] {
+            let properties = json!({"properties":{"sha256":digest}});
+            for file in [properties.clone(), json!({"allOf":[{}, properties]})] {
+                let schema = json!({"properties":{"file":file},"$defs":{
+                    "no":false,
+                    "yes":true,
+                    "chain":{"$ref":"#/$defs/no"},
+                    "cycle":{"$ref":"#/$defs/cycle"}}});
+                assert_eq!(kept(&schema, json!({}), &["file"]), expected, "{file}");
+            }
+        }
+        // The size is a whole number.
+        for (name, expected) in [("integer", &BOTH[..]), ("string", &["sha256"])] {
+            let file = json!({"properties":{"byteSize":{"type":name}}});
+            assert_eq!(kept_in(file), expected, "{name}");
+        }
+        // A reference tells the branches of a union apart, too.
+        let branch =
+            |kind: &str, file: Value| json!({"properties":{"kind":{"$ref":kind},"file":file}});
+        let schema = json!({"$defs":{"a":{"const":"a"},"b":{"enum":["b"]}},"oneOf":[
+            branch("#/$defs/a", closed(&BOTH)), branch("#/$defs/b", closed(&[]))]});
         assert_eq!(kept(&schema, json!({"kind":"a"}), &["file"]), BOTH);
         assert_eq!(kept(&schema, json!({"kind":"b"}), &["file"]), NONE);
     }

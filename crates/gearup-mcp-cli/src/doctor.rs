@@ -1,11 +1,11 @@
 //! 로그인·환경 변수·세션·서버 연결·로컬 엔진 상태를 읽기 전용으로 진단한다.
 use crate::{
     Error, Result,
-    credentials::{self, Credentials, Stored},
+    credentials::{self, Stored},
     failure, local_engines,
     registry_sync::default_server,
     remote_bridge::{self, Gateway},
-    session::{self, Session, Snapshot},
+    session::{self, Session, Snapshot, Unread},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -72,11 +72,16 @@ const SYNC: &str = "Run 'gearup sync --server <url>'";
 
 /// Runs every check. Nothing is written, and a stored login is not renewed.
 pub(crate) async fn run(server: Option<&str>, offline: bool) -> Result<Value> {
-    let snapshot = Snapshot::read();
-    // Every check is about the sign-in of the snapshot. Without one, the login is read on its own.
-    let login = match &snapshot {
-        Ok(snapshot) => snapshot.login().clone(),
-        Err(_) => Credentials::load(),
+    // Every check is about the one sign-in that was read here, also if the session file failed.
+    let (snapshot, login) = match Snapshot::read_or_login() {
+        Ok(snapshot) => {
+            let login = snapshot.login().clone();
+            (Ok(snapshot), login)
+        }
+        Err(unread) => {
+            let Unread { error, login } = *unread;
+            (Err(error), login)
+        }
     };
     let token = env::var_os("GEARUP_TOKEN").is_some();
     let session = snapshot.as_ref().ok().and_then(|s| s.session(None).ok()?);

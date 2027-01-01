@@ -3,8 +3,8 @@
 //! A path that was checked and is then opened by name can lead somewhere else by then. So every
 //! folder on the way is opened without following a link and stays open. Files are reached through
 //! the handle of their folder: `/proc/self/fd` on Linux and `/.vol` on macOS stand in for `openat`,
-//! which safe Rust does not have. On Windows an open folder cannot be renamed or replaced. Where no
-//! such way exists, the names are compared with the handles again after each step.
+//! which safe Rust does not have. On Windows an open folder cannot be renamed or replaced, so its
+//! name is as good. Where no such way exists, the folder is refused and its plain path is not used.
 use std::{
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
@@ -20,6 +20,8 @@ pub(crate) enum Fault {
     Missing,
     /// A folder or device where a file has to be, or the other way round.
     WrongKind,
+    /// The system has no way to reach the folder that does not depend on its name.
+    Unanchored,
     Failed,
 }
 
@@ -73,30 +75,36 @@ fn open_regular(place: &Path) -> io::Result<File> {
         .open(place)
 }
 
+/// How files and folders are held on Windows. Tests check this on every system.
+#[cfg(any(windows, test))]
+mod hold {
+    /// FILE_SHARE_READ and FILE_SHARE_WRITE. Without FILE_SHARE_DELETE nobody can rename or delete
+    /// what is open.
+    pub const SHARE: u32 = 0x1 | 0x2;
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const TRAVERSE: u32 = 0x20;
+    const READ_ATTRIBUTES: u32 = 0x80;
+    /// The second one is for a folder that this user may pass but not list. Windows ignores the
+    /// share mode of a handle that may only read attributes, so that alone would hold nothing.
+    pub const FOLDER_ACCESS: [u32; 2] = [GENERIC_READ, TRAVERSE | READ_ATTRIBUTES];
+}
+
 #[cfg(windows)]
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-/// FILE_SHARE_READ and FILE_SHARE_WRITE. Without FILE_SHARE_DELETE nobody can rename what is open.
-#[cfg(windows)]
-const SHARE_KEEP: u32 = 0x3;
 
 #[cfg(windows)]
 fn open_folder(place: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const READ_ATTRIBUTES: u32 = 0x80;
-    let mut options = OpenOptions::new();
-    options.custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT);
-    options
-        .read(true)
-        .share_mode(SHARE_KEEP)
-        .open(place)
-        // A folder that this user may not list. One below it that is open still keeps its name.
-        .or_else(|_| {
-            options
-                .access_mode(READ_ATTRIBUTES)
-                .share_mode(0x7)
-                .open(place)
-        })
+    let open = |access| {
+        OpenOptions::new()
+            .access_mode(access)
+            .share_mode(hold::SHARE)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(place)
+    };
+    let [list, pass] = hold::FOLDER_ACCESS;
+    open(list).or_else(|_| open(pass))
 }
 
 #[cfg(windows)]
@@ -104,30 +112,66 @@ fn open_regular(place: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     let held = OpenOptions::new()
         .read(true)
-        .share_mode(SHARE_KEEP)
+        .share_mode(hold::SHARE)
         .custom_flags(OPEN_REPARSE_POINT)
         .open(place)?;
-    if !held.metadata()?.is_file() {
+    let meta = held.metadata()?;
+    if !meta.is_file() {
         return Ok(held);
     }
     // Opened again without the flag, so files that a cloud folder fetches on demand can be read.
-    File::open(place)
+    let file = File::open(place)?;
+    if !same(&identify(&meta, place), &identify(&file.metadata()?, place)) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+/// What tells one file or folder from another: its device and inode.
+#[cfg(unix)]
+type Identity = (u64, u64);
+
+#[cfg(unix)]
+fn identify(meta: &Metadata, _: &Path) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// What tells one file or folder from another on Windows, as stable Rust does not show the file
+/// index: the real path, whether it is a folder, and the time of its creation in units of 100 ns.
+#[cfg(any(windows, test))]
+type Traits = (PathBuf, bool, u64);
+#[cfg(windows)]
+type Identity = Traits;
+
+/// `meta` is of what was found at `place`. The real path shows a link that took the place of any
+/// folder above it.
+#[cfg(windows)]
+fn identify(meta: &Metadata, place: &Path) -> Option<Identity> {
+    use std::os::windows::fs::MetadataExt;
+    let real = fs::canonicalize(place).ok()?;
+    Some((real, meta.is_dir(), meta.creation_time()))
+}
+
+/// Whether both are known and equal. What the system does not tell is never the same.
+fn same<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+    a.is_some() && a == b
+}
+
+/// Finds a path that leads to the folder behind a handle, whatever its name leads to by now. The
+/// path is the one it was opened with. `None` means that there is no such way.
+type Anchor = fn(&File, &Path) -> Option<PathBuf>;
+
+/// The handle keeps the name as it is, so the path stays right once it is known to lead there.
+#[cfg(windows)]
+fn anchor(handle: &File, place: &Path) -> Option<PathBuf> {
+    let named = identify(&look(place).ok()?, place);
+    let held = identify(&handle.metadata().ok()?, place);
+    same(&named, &held).then(|| place.to_owned())
 }
 
 #[cfg(unix)]
-fn same(a: &Metadata, b: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-/// The open handles already keep the names as they are.
-#[cfg(not(unix))]
-fn same(_: &Metadata, _: &Metadata) -> bool {
-    true
-}
-
-/// A path that leads to the folder behind `handle`, whatever its name leads to by now.
-fn through(handle: &File) -> Option<PathBuf> {
+fn anchor(handle: &File, _: &Path) -> Option<PathBuf> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let path = {
         use std::os::fd::AsRawFd;
@@ -141,8 +185,8 @@ fn through(handle: &File) -> Option<PathBuf> {
     };
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     let path = PathBuf::new();
-    let found = fs::metadata(&path).ok()?;
-    same(&found, &handle.metadata().ok()?).then_some(path)
+    let found = identify(&fs::metadata(&path).ok()?, &path);
+    same(&found, &identify(&handle.metadata().ok()?, &path)).then_some(path)
 }
 
 /// What is at `place`. A link is refused and never followed.
@@ -163,8 +207,9 @@ fn refused(place: &Path) -> Fault {
 }
 
 struct Step {
-    handle: File,
-    /// Leads to the folder through its handle, or is its plain path where there is no such way.
+    _handle: File,
+    identity: Option<Identity>,
+    /// Leads to the folder as long as the handle is open.
     reach: PathBuf,
 }
 
@@ -173,19 +218,20 @@ pub(crate) struct Folder {
     path: PathBuf,
     /// From the root down to this folder, one for each part of `path`.
     steps: Vec<Step>,
+    anchor: Anchor,
 }
 
 impl Folder {
     pub(crate) fn open(path: &Path) -> Checked<Self> {
-        Self::walk(path, false)
+        Self::walk(path, false, anchor)
     }
 
     /// Like `open`, and creates the folders that are missing.
     pub(crate) fn create(path: &Path) -> Checked<Self> {
-        Self::walk(path, true)
+        Self::walk(path, true, anchor)
     }
 
-    fn walk(path: &Path, create: bool) -> Checked<Self> {
+    fn walk(path: &Path, create: bool, anchor: Anchor) -> Checked<Self> {
         if !path.is_absolute() {
             return Err(Fault::Failed);
         }
@@ -193,6 +239,7 @@ impl Folder {
         let mut folder = Self {
             path: path.components().take_while(root).collect(),
             steps: vec![],
+            anchor,
         };
         folder.hold(&folder.path.clone())?;
         for part in path.components().skip_while(root) {
@@ -210,7 +257,7 @@ impl Folder {
     }
 
     fn enter(&mut self, name: &OsStr, create: bool) -> Checked<()> {
-        let place = self.place(name);
+        let place = self.place(name)?;
         let mut found = look(&place);
         if create && matches!(found, Err(Fault::Missing)) {
             match fs::create_dir(&place) {
@@ -227,21 +274,28 @@ impl Folder {
 
     fn hold(&mut self, place: &Path) -> Checked<()> {
         let handle = open_folder(place).map_err(|_| refused(place))?;
-        if !handle.metadata().map_err(|_| Fault::Failed)?.is_dir() {
+        let meta = handle.metadata().map_err(|_| Fault::Failed)?;
+        if !meta.is_dir() {
             return Err(Fault::Link);
         }
-        let reach = through(&handle).unwrap_or_else(|| self.path.clone());
-        self.steps.push(Step { handle, reach });
+        // Without an anchor nothing in this folder may be looked up, created or renamed.
+        let reach = (self.anchor)(&handle, place).ok_or(Fault::Unanchored)?;
+        self.steps.push(Step {
+            identity: identify(&meta, place),
+            _handle: handle,
+            reach,
+        });
         Ok(())
     }
 
-    fn reach(&self) -> &Path {
-        self.steps.last().map_or(&self.path, |step| &step.reach)
+    fn reach(&self) -> Checked<&Path> {
+        let step = self.steps.last().ok_or(Fault::Unanchored)?;
+        Ok(&step.reach)
     }
 
     /// Where `name` is in this folder, for the calls below.
-    fn place(&self, name: &OsStr) -> PathBuf {
-        self.reach().join(name)
+    fn place(&self, name: &OsStr) -> Checked<PathBuf> {
+        Ok(self.reach()?.join(name))
     }
 
     /// The path as a person would write it.
@@ -252,8 +306,7 @@ impl Folder {
     /// Whether the path still names the folders that are open.
     fn unmoved(&self) -> Checked<()> {
         for (path, step) in self.path.ancestors().zip(self.steps.iter().rev()) {
-            let held = step.handle.metadata().map_err(|_| Fault::Failed)?;
-            if !look(path).is_ok_and(|found| same(&found, &held)) {
+            if !look(path).is_ok_and(|found| same(&identify(&found, path), &step.identity)) {
                 return Err(Fault::Link);
             }
         }
@@ -262,26 +315,21 @@ impl Folder {
 
     /// Opens a regular file in this folder. Only the handle that comes back may be read.
     pub(crate) fn open_file(&self, name: &OsStr) -> Checked<File> {
-        let place = self.place(name);
+        let place = self.place(name)?;
         if !look(&place)?.is_file() {
             return Err(Fault::WrongKind);
         }
         let file = open_regular(&place).map_err(|_| refused(&place))?;
-        let opened = file.metadata().map_err(|_| Fault::Failed)?;
-        if !opened.is_file() {
+        if !file.metadata().map_err(|_| Fault::Failed)?.is_file() {
             return Err(Fault::Link);
         }
         self.unmoved()?;
-        // Opened by its plain path, so the folder may have been another one just for that moment.
-        if self.reach() == self.path && !same(&look(&place)?, &opened) {
-            return Err(Fault::Link);
-        }
         Ok(file)
     }
 
     /// Whether a file may be saved as `name`: nothing or a regular file is there.
     pub(crate) fn accepts(&self, name: &OsStr) -> Checked<()> {
-        match look(&self.place(name)) {
+        match look(&self.place(name)?) {
             Ok(meta) if !meta.is_file() => Err(Fault::WrongKind),
             Ok(_) | Err(Fault::Missing) => Ok(()),
             Err(fault) => Err(fault),
@@ -290,7 +338,7 @@ impl Folder {
 
     /// A new file in this folder. Dropping it deletes it, for which the folder has to be open still.
     pub(crate) fn temporary(&self) -> Checked<NamedTempFile> {
-        let file = NamedTempFile::new_in(self.reach()).map_err(|_| Fault::Failed)?;
+        let file = NamedTempFile::new_in(self.reach()?).map_err(|_| Fault::Failed)?;
         self.unmoved()?;
         Ok(file)
     }
@@ -298,7 +346,7 @@ impl Folder {
     /// Gives a file from `temporary` its name. The rename replaces a link and does not follow it.
     pub(crate) fn persist(&self, file: NamedTempFile, name: &OsStr) -> Checked<()> {
         self.unmoved()?;
-        file.persist(self.place(name)).map_err(|_| Fault::Failed)?;
+        file.persist(self.place(name)?).map_err(|_| Fault::Failed)?;
         Ok(())
     }
 }
@@ -425,15 +473,98 @@ mod tests {
         fs::create_dir(base.join("work")).unwrap();
         fs::write(base.join("work/file"), "mine").unwrap();
         let folder = Folder::open(&base.join("work")).unwrap();
-        assert_ne!(folder.reach(), folder.path());
+        assert_ne!(folder.reach().unwrap(), folder.path());
         fs::rename(base.join("work"), base.join("moved")).unwrap();
         fs::create_dir(base.join("work")).unwrap();
         fs::write(base.join("work/file"), "other").unwrap();
-        let place = folder.place(OsStr::new("file"));
+        let place = folder.place(OsStr::new("file")).unwrap();
         assert_eq!(text(open_regular(&place).unwrap()), "mine");
-        let file = NamedTempFile::new_in(folder.reach()).unwrap();
-        file.persist(folder.place(OsStr::new("new"))).unwrap();
+        let file = NamedTempFile::new_in(folder.reach().unwrap()).unwrap();
+        file.persist(folder.place(OsStr::new("new")).unwrap())
+            .unwrap();
         assert!(base.join("moved/new").exists() && !base.join("work/new").exists());
+    }
+
+    /// As without /proc, or on a volume that /.vol does not know. The plain path would do, but
+    /// nothing may be read, created or renamed through it.
+    #[test]
+    fn a_folder_without_an_anchor_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::write(base.join("file"), "mine").unwrap();
+        let none: Anchor = |_, _| None;
+        for create in [false, true] {
+            for path in [base.clone(), base.join("new"), base.join("new/deep")] {
+                let folder = Folder::walk(&path, create, none);
+                assert_eq!(folder.err(), Some(Fault::Unanchored), "{path:?} {create}");
+            }
+        }
+        // Only the last folder is on such a volume.
+        let last: Anchor = |handle, place| {
+            let inside = fs::metadata(place.join("file")).is_ok();
+            if inside { None } else { anchor(handle, place) }
+        };
+        for path in [base.clone(), base.join("new")] {
+            let folder = Folder::walk(&path, true, last);
+            assert_eq!(folder.err(), Some(Fault::Unanchored), "{path:?}");
+        }
+        // Even a folder that lost its way does not fall back to its name.
+        let mut folder = Folder::open(&base).unwrap();
+        let file = folder.temporary().unwrap();
+        folder.steps.clear();
+        let name = OsStr::new("file");
+        assert_eq!(folder.open_file(name).err(), Some(Fault::Unanchored));
+        assert_eq!(folder.accepts(name), Err(Fault::Unanchored));
+        assert_eq!(folder.temporary().err(), Some(Fault::Unanchored));
+        assert_eq!(folder.persist(file, name), Err(Fault::Unanchored));
+        assert_eq!(fs::read_to_string(base.join("file")).unwrap(), "mine");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    }
+
+    /// The rules for Windows, which hold on any system.
+    #[test]
+    fn windows_holds_names_and_compares_what_it_knows() {
+        const SHARE_DELETE: u32 = 0x4;
+        assert_eq!(hold::SHARE & SHARE_DELETE, 0);
+        // A handle only holds the name if it may do one of these.
+        for access in hold::FOLDER_ACCESS {
+            assert_ne!(access & (hold::GENERIC_READ | hold::TRAVERSE), 0);
+        }
+        let known: Option<Traits> = Some((r"\\?\C:\work".into(), true, 7));
+        assert!(same(&known, &known.clone()));
+        for other in [
+            Some((r"\\?\C:\victim".into(), true, 7)),
+            Some((r"\\?\C:\work".into(), false, 7)),
+            Some((r"\\?\C:\work".into(), true, 8)),
+            None,
+        ] {
+            assert!(!same(&known, &other) && !same(&other, &known), "{other:?}");
+        }
+        assert!(!same::<Traits>(&None, &None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_folder_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("above/work")).unwrap();
+        fs::create_dir(base.join("other")).unwrap();
+        let folder = Folder::open(&base.join("above/work")).unwrap();
+        for name in ["above", "above/work"] {
+            assert!(fs::rename(base.join(name), base.join("moved")).is_err());
+            assert!(fs::remove_dir(base.join(name)).is_err());
+        }
+        let name = OsStr::new("file");
+        folder.persist(folder.temporary().unwrap(), name).unwrap();
+        assert_eq!(text(folder.open_file(name).unwrap()), "");
+        assert_eq!(folder.unmoved(), Ok(()));
+        // The identity of another folder is another one.
+        let other = Folder::open(&base.join("other")).unwrap();
+        let identity = |folder: &Folder| folder.steps.last().unwrap().identity.clone();
+        assert!(!same(&identity(&folder), &identity(&other)));
+        drop(folder);
+        fs::rename(base.join("above"), base.join("moved")).unwrap();
     }
 
     /// As in a home folder of a shared computer, which others may pass but not list.
