@@ -168,14 +168,21 @@ fn manifest_role(bytes: &[u8]) -> Result<Role> {
     Role::deserialize(&doc["role"]).map_err(|_| "INVALID_MANIFEST_ROLE".into())
 }
 
+/// Without `server`, this syncs with the server of the session or else of the stored login.
 pub async fn sync(
-    server: &str,
+    server: Option<&str>,
     role: Option<Role>,
     scope: Scope,
     path: Option<&Path>,
 ) -> Result<Value> {
+    let server = match server {
+        Some(server) => server.to_owned(),
+        None => {
+            default_server(Snapshot::read()?.session(None)?.as_ref())?.ok_or("SERVER_REQUIRED")?
+        }
+    };
+    let server = remote_bridge::server_url(&server)?;
     if let Some(path) = path {
-        let server = remote_bridge::server_url(server)?;
         if let Some(role) = role {
             scope.cookie(role)?;
         }
@@ -198,12 +205,10 @@ pub async fn sync(
         return Ok(session::status(Some(&session), None));
     }
     let snapshot = Snapshot::read()?;
-    let saved_origin = snapshot.saved_origin();
     let Some(role) = role else {
-        let session = connect(server, None, &scope, None, &snapshot, saved_origin).await?;
+        let session = connect(&server, None, &scope, None, &snapshot, &snapshot).await?;
         return Ok(session::status(Some(&session), None));
     };
-    let server = remote_bridge::server_url(server)?;
     scope.cookie(role)?;
     let saved = snapshot.saved_for(&server, role);
     let refresh = Refresh {
@@ -214,35 +219,41 @@ pub async fn sync(
         context: saved.as_ref().and_then(|s| s.available_context.clone()),
         saved: saved.map(|s| s.scope),
     };
-    refresh.run(&snapshot, saved_origin).await
+    refresh.run(&snapshot, snapshot.saved_origin()).await
 }
 
-/// Syncs the account of a login that was just stored.
-pub(crate) async fn sign_in(server: &str, role: Option<Role>) -> Result<Value> {
+/// Syncs the account of a login that was just stored. Of the `previous` session only the access cap
+/// can return, which never widens anything.
+pub(crate) async fn sign_in(
+    server: &str,
+    role: Option<Role>,
+    previous: &Snapshot,
+) -> Result<Value> {
     let snapshot = Snapshot::read()?;
-    let saved_origin = snapshot.saved_origin();
     let wanted = Scope::default();
-    let session = connect(server, role, &wanted, None, &snapshot, saved_origin).await?;
+    let session = connect(server, role, &wanted, None, &snapshot, previous).await?;
     let mut status = session::status(Some(&session), None);
     status["scope"] = json!(session.scope);
     Ok(status)
 }
 
-/// Resolves the role and scope through whoami, then caches that role's manifest.
+/// Resolves the role and scope through whoami, then caches that role's manifest. The access cap in
+/// `capped` holds if the account still has that company.
 async fn connect(
     server: &str,
     role: Option<Role>,
     wanted: &Scope,
     current: Option<&Session>,
     expected: &Snapshot,
-    saved_origin: Option<String>,
+    capped: &Snapshot,
 ) -> Result<Session> {
     let server = remote_bridge::server_url(server)?;
+    let saved_origin = expected.saved_origin();
     let (who, _) = remote_bridge::whoami(&server, saved_origin.as_deref()).await?;
     let role = who.choose_role(role)?;
     let current = current.filter(|s| s.role == role).map(|s| &s.scope);
     let mut scope = who.resolve(role, wanted, current)?;
-    let saved = expected.saved_for(&server, role);
+    let saved = capped.saved_for(&server, role);
     scope.settle_cap(wanted, saved.as_ref().map(|s| &s.scope));
     let (manifest, auth) = fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
     let mut session = Session {
@@ -348,16 +359,7 @@ async fn switch(target: SwitchTarget, pinned: Option<Role>, snapshot: &Snapshot)
         wanted.cookie(role)?;
     }
     let server = known_server(session.as_ref())?;
-    let saved_origin = session.as_ref().and_then(|s| s.token_origin.clone());
-    let session = connect(
-        &server,
-        role,
-        &wanted,
-        session.as_ref(),
-        snapshot,
-        saved_origin,
-    )
-    .await?;
+    let session = connect(&server, role, &wanted, session.as_ref(), snapshot, snapshot).await?;
     Ok(session::status(Some(&session), None))
 }
 
@@ -365,14 +367,18 @@ pub async fn switch_context(target: SwitchTarget) -> Result<Value> {
     switch(target, None, &Snapshot::read()?).await
 }
 
-fn known_server(session: Option<&Session>) -> Result<String> {
+fn default_server(session: Option<&Session>) -> Result<Option<String>> {
     if let Some(session) = session {
-        return Ok(session.server.clone());
+        return Ok(Some(session.server.clone()));
     }
     match env::var("GEARUP_SERVER") {
-        Ok(server) => Ok(server),
-        Err(_) => credentials::login_server()?.ok_or_else(|| "SYNC_REQUIRED".into()),
+        Ok(server) => Ok(Some(server)),
+        Err(_) => credentials::login_server(),
     }
+}
+
+fn known_server(session: Option<&Session>) -> Result<String> {
+    default_server(session)?.ok_or_else(|| "SYNC_REQUIRED".into())
 }
 
 /// Whether whoami gave no answer at all: the gateway was not reached or has no such route.
@@ -422,32 +428,22 @@ pub async fn whoami(server: Option<&str>) -> Result<Value> {
 
 async fn whoami_for_session(pinned: Option<Role>, snapshot: &Snapshot) -> Result<Value> {
     let session = snapshot.session(pinned)?;
-    let saved_origin = session.as_ref().and_then(|s| s.token_origin.as_deref());
     describe_account(
         &known_server(session.as_ref())?,
         session.as_ref(),
-        saved_origin,
+        snapshot.saved_origin().as_deref(),
     )
     .await
 }
 
 /// First use of an MCP server without `--role`, or of `gearup remote`: signs in from the
 /// environment or with the stored login.
-async fn bootstrap() -> Result<()> {
+async fn bootstrap(snapshot: &Snapshot) -> Result<()> {
     let server = known_server(None)?;
     if !remote_bridge::can_sign_in(&server)? {
         return Err("SYNC_REQUIRED".into());
     }
-    match connect(
-        &server,
-        None,
-        &Scope::default(),
-        None,
-        &Snapshot::Missing,
-        None,
-    )
-    .await
-    {
+    match connect(&server, None, &Scope::default(), None, snapshot, snapshot).await {
         // A concurrent request or process created the session first. Use that one.
         Err(Error::Local(reason)) if reason == "SESSION_CHANGED" => Ok(()),
         result => result.map(|_| ()),
@@ -706,8 +702,8 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
         Caller::Mcp { pinned } => pinned.is_none(),
     };
     let mut sign_in_error = None;
-    if signs_in && snapshot == Snapshot::Missing {
-        match bootstrap().await {
+    if signs_in && snapshot.is_empty() {
+        match bootstrap(&snapshot).await {
             Ok(()) => snapshot = Snapshot::read()?,
             Err(error) if name == "gearup.status" => sign_in_error = Some(failure(error)),
             Err(error) => return Err(error),

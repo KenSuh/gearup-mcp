@@ -32,6 +32,8 @@ struct Request {
     body: String,
 }
 
+type Act = Box<dyn FnOnce() + Send>;
+
 /// What the mock knows and how it behaves. Tokens are `access-secret-N` and `refresh-secret-N`.
 struct Gateway {
     /// The number in the only tokens that are valid now. 0 before the first login.
@@ -46,8 +48,14 @@ struct Gateway {
     rotates: bool,
     /// Turns every token down.
     locked_out: bool,
+    /// Refuses every refresh token.
+    refuses_renewal: bool,
     roles: Value,
     default_role: Value,
+    /// The path of the server's address, such as `/base`. Nothing is served outside it.
+    base: String,
+    /// Runs once while the named request is being answered.
+    meanwhile: Option<(&'static str, Act)>,
     log: Vec<Request>,
 }
 
@@ -73,6 +81,9 @@ impl Gateway {
             return (400, json!({"error":"invalid_grant"}));
         }
         let refreshing = given("grant_type") == "refresh_token";
+        if refreshing && self.refuses_renewal {
+            return (400, json!({"error":"invalid_grant"}));
+        }
         self.issued += 1;
         let mut reply = json!({"access_token":format!("access-secret-{}", self.issued),
             "token_type":"Bearer","expires_in":self.expires_in,"scope":"mcp"});
@@ -83,7 +94,15 @@ impl Gateway {
     }
 
     fn answer(&mut self, request: &Request) -> (u16, String) {
-        match request.line.as_str() {
+        let Some(line) = request.line.split_once(' ').and_then(|(method, path)| {
+            Some(format!("{method} {}", path.strip_prefix(&self.base)?))
+        }) else {
+            return (404, String::new());
+        };
+        if let Some((_, act)) = self.meanwhile.take_if(|(at, _)| *at == line) {
+            act();
+        }
+        match line.as_str() {
             METADATA => return (self.metadata_status, self.metadata.to_string()),
             TOKEN => {
                 assert!(
@@ -102,7 +121,7 @@ impl Gateway {
                 "error":{"code":-32001,"message":"MCP_UNAUTHENTICATED"}});
             return (401, error.to_string());
         }
-        let reply = match request.line.as_str() {
+        let reply = match line.as_str() {
             WHOAMI => json!({"sub":"subject","defaultRole":self.default_role,"roles":self.roles}),
             MANIFEST => manifest("demand"),
             "GET /mcp/supplier/manifest" => manifest("supplier"),
@@ -149,8 +168,12 @@ struct Mock {
 
 impl Mock {
     fn new() -> Self {
+        Self::under("")
+    }
+
+    fn under(base: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://{}{base}", listener.local_addr().unwrap());
         let metadata = json!({"issuer":url,
             "authorization_endpoint":format!("{url}/mcp/oauth/authorize"),
             "token_endpoint":format!("{url}/api/mcp/oauth/token"),
@@ -168,8 +191,11 @@ impl Mock {
             token_fault: None,
             rotates: true,
             locked_out: false,
+            refuses_renewal: false,
             roles: json!([demand()]),
             default_role: Value::Null,
+            base: base.to_owned(),
+            meanwhile: None,
             log: Vec::new(),
         }));
         let served = gateway.clone();
@@ -501,9 +527,11 @@ fn login_stores_the_tokens_and_syncs_the_account() {
     let saved = cli.credentials();
     let expires = saved["expiresAtEpochSecs"].as_u64().unwrap();
     assert!((started + 3600..started + 3660).contains(&expires));
+    let login_id = saved["loginId"].as_str().unwrap();
+    assert_eq!(login_id.len(), 43);
     assert_eq!(
         saved,
-        json!({"origin":mock.url,"tokenEndpoint":format!("{}/api/mcp/oauth/token", mock.url),
+        json!({"loginId":login_id,"server":mock.url,"origin":mock.url,"tokenEndpoint":format!("{}/api/mcp/oauth/token", mock.url),
             "clientId":"gearup-mcp-cli","accessToken":"access-secret-1",
             "refreshToken":"refresh-secret-1","expiresAtEpochSecs":expires})
     );
@@ -525,43 +553,19 @@ fn login_stores_the_tokens_and_syncs_the_account() {
 #[test]
 fn a_callback_that_does_not_belong_to_the_login_is_refused() {
     let wrong = "A".repeat(43);
-    for (query, status, error, oauth) in [
-        (
-            vec![("code", CODE), ("state", wrong.as_str())],
-            400,
-            "LOGIN_STATE_MISMATCH",
-            None,
-        ),
-        (
-            vec![("code", CODE), ("state", "")],
-            400,
-            "LOGIN_STATE_MISMATCH",
-            None,
-        ),
-        (vec![("code", CODE)], 400, "LOGIN_STATE_MISMATCH", None),
-        (
-            vec![("error", "access_denied")],
-            400,
-            "LOGIN_DENIED",
-            Some("access_denied"),
-        ),
-        (
-            vec![("error", "<script>x</script>")],
-            400,
-            "LOGIN_DENIED",
-            None,
-        ),
+    for query in [
+        vec![("code", CODE), ("state", wrong.as_str())],
+        vec![("code", CODE), ("state", "")],
+        vec![("code", CODE)],
     ] {
         let mock = Mock::new();
         let cli = Cli::new();
         let login = cli.login(&mock, &[]);
         let page = login.visit(&query);
-        assert!(page.starts_with(&format!("HTTP/1.1 {status}")), "{page}");
-        assert!(!page.contains("<script>") && !page.contains(DONE), "{page}");
+        assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+        assert!(!page.contains(DONE), "{page}");
         let value = login.finish(1);
-        assert_eq!(value["error"], error);
-        assert_eq!(value["oauthError"], json!(oauth));
-        assert!(!value.to_string().contains("script"));
+        assert_eq!(value["error"], "LOGIN_STATE_MISMATCH");
         assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
         assert!(!cli.credentials_path().exists());
     }
@@ -1098,4 +1102,285 @@ fn login_opens_the_browser_unless_told_not_to() {
         assert_eq!(login.approve(&mock).finish(0)["loggedIn"], true);
         assert_eq!(fs::read_to_string(&log).unwrap(), format!("1\n{address}\n"));
     }
+}
+
+/// Guard of V421CLI-C1. Another account signs in over an existing session and still has to choose
+/// a role, so nothing that was selected or listed for the first account may stay.
+#[test]
+fn another_account_never_inherits_the_previous_selection() {
+    let other_account = || {
+        let mut company = demand();
+        company["activeScopeId"] = json!("202");
+        company["companies"][0]["tenantId"] = json!("202");
+        json!([company, supplier()])
+    };
+    let mock = Mock::new();
+    let cli = Cli::new();
+    cli.signed_in(&mock);
+    assert_eq!(cli.run(&["status"], 0)["company"], "101");
+    mock.set(|gateway| gateway.roles = other_account());
+    let value = cli.login(&mock, &[]).approve(&mock).finish(1);
+    assert_eq!(value["error"], "ROLE_SELECTION_REQUIRED");
+    assert_eq!(value["loggedIn"], true);
+    assert!(!cli.session_path().exists());
+    let status = cli.run(&["status"], 0);
+    for key in [
+        "role",
+        "server",
+        "company",
+        "demandAccess",
+        "manifestSha256",
+        "availableContext",
+    ] {
+        assert_eq!(status[key], Value::Null, "{key}");
+    }
+    assert_eq!(cli.run(&["whoami"], 0)["active"], Value::Null);
+    mock.forget();
+    assert_eq!(taxonomy(&cli, 1)["error"], "SYNC_REQUIRED");
+    assert_eq!(mock.count(CALL), 0);
+    cli.run(&["switch", "--role", "demand"], 0);
+    assert_eq!(cli.run(&["status"], 0)["company"], "202");
+    assert!(!mock.sent("101"), "the old company is never sent");
+
+    // The pin of GEARUP_TOKEN does not belong to either account, so it stays and still binds.
+    let cli = Cli::new();
+    let with_token = |mock: &Mock, origin: bool, server: &str, code| {
+        let token = format!("access-secret-{}", mock.gateway.lock().unwrap().issued);
+        let mut cmd = cli.command();
+        cmd.env("GEARUP_TOKEN", token)
+            .args(["sync", "--server", server, "--role", "demand"]);
+        if origin {
+            cmd.env("GEARUP_TOKEN_ORIGIN", server);
+        }
+        finish(&mut cmd, code)
+    };
+    with_token(&mock, true, &mock.url, 0);
+    assert_eq!(json_file(&cli.session_path())["tokenOrigin"], mock.url);
+    cli.login(&mock, &[]).approve(&mock).finish(1);
+    assert_eq!(
+        json_file(&cli.session_path()),
+        json!({"tokenOrigin":mock.url})
+    );
+    assert_eq!(cli.run(&["status"], 0)["role"], Value::Null);
+    let elsewhere = Mock::new();
+    let error = with_token(&mock, false, &elsewhere.url, 1);
+    assert_eq!(error["error"], "TOKEN_ORIGIN_MISMATCH");
+    assert!(elsewhere.lines().is_empty());
+    with_token(&mock, false, &mock.url, 0);
+    assert_eq!(json_file(&cli.session_path())["tokenOrigin"], mock.url);
+}
+
+/// Part of V421CLI-C1: a command that is under way while another account signs in.
+#[test]
+fn a_login_during_a_command_does_not_mix_two_accounts() {
+    // What a login of another account does to the file while this command waits for an answer.
+    let replace_login = |cli: &Cli| {
+        let path = cli.credentials_path();
+        move || {
+            let mut saved = json_file(&path);
+            saved["loginId"] = json!("another-login");
+            saved["accessToken"] = json!("another-secret-1");
+            fs::write(&path, saved.to_string()).unwrap();
+        }
+    };
+    // The roles and the manifest of the first account are not saved for the second one.
+    for at in [WHOAMI, MANIFEST] {
+        let mock = Mock::new();
+        let cli = Cli::new();
+        cli.signed_in(&mock);
+        fs::remove_file(cli.session_path()).unwrap();
+        let act = replace_login(&cli);
+        mock.set(|gateway| gateway.meanwhile = Some((at, Box::new(act))));
+        cli.run(&["sync", "--server", &mock.url], 1);
+        assert!(!cli.session_path().exists(), "{at}");
+    }
+    // A request for the first account's company is not repeated with the second one's token.
+    let mock = Mock::new();
+    let cli = Cli::new();
+    cli.signed_in(&mock);
+    cli.edit_credentials("accessToken", json!("stale-secret-0"));
+    let act = replace_login(&cli);
+    mock.set(|gateway| gateway.meanwhile = Some((CALL, Box::new(act))));
+    assert_eq!(taxonomy(&cli, 1)["error"], "SESSION_CHANGED");
+    assert_eq!(mock.lines(), [CALL]);
+    assert!(!mock.sent("another-secret-1"));
+}
+
+/// The narrower access a user set is no leftover of an account: signing in again keeps it on a
+/// company that the account still has.
+#[test]
+fn signing_in_again_keeps_the_access_cap() {
+    let mock = Mock::new();
+    let cli = Cli::new();
+    cli.signed_in(&mock);
+    let capped = [
+        "sync",
+        "--server",
+        &mock.url,
+        "--role",
+        "demand",
+        "--demand-access",
+        "delegate",
+    ];
+    cli.run(&capped, 0);
+    cli.signed_in(&mock);
+    assert_eq!(cli.run(&["status"], 0)["demandAccess"], "delegate");
+}
+
+/// Guard of V421CLI-C2. Only an answer with the state of this login may say that it was refused.
+#[test]
+fn a_refusal_counts_only_with_the_state_of_the_login() {
+    let wrong = "A".repeat(43);
+    for code in ["access_denied", "<script>x</script>"] {
+        for (state, error, oauth) in [
+            (None, "LOGIN_STATE_MISMATCH", None),
+            (Some(""), "LOGIN_STATE_MISMATCH", None),
+            (Some(wrong.as_str()), "LOGIN_STATE_MISMATCH", None),
+            (
+                Some("matching"),
+                "LOGIN_DENIED",
+                Some(code).filter(|code| *code == "access_denied"),
+            ),
+        ] {
+            let mock = Mock::new();
+            let cli = Cli::new();
+            let login = cli.login(&mock, &[]);
+            let asked = login.asked();
+            let mut query = vec![("error", code)];
+            query.extend(state.map(|state| {
+                let matching = state == "matching";
+                ("state", if matching { &asked["state"] } else { state })
+            }));
+            let page = login.visit(&query);
+            assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+            assert!(!page.contains("<script>") && !page.contains(DONE), "{page}");
+            let cancelled = page.contains("취소");
+            assert_eq!(cancelled, error == "LOGIN_DENIED", "{state:?}: {page}");
+            let value = login.finish(1);
+            assert_eq!(value["error"], error, "{state:?}");
+            assert_eq!(value["oauthError"], json!(oauth));
+            assert!(!value.to_string().contains("script"));
+            assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
+            assert!(!cli.credentials_path().exists());
+        }
+    }
+}
+
+/// Guard of V421CLI-C3. A login that the server turns down is not active. One that only lacks a
+/// choice, or whose sync fails for another reason, is.
+#[test]
+fn only_an_accepted_login_is_reported_as_logged_in() {
+    type Change = fn(&mut Gateway);
+    let cases: [(Change, &str, Value, bool, &[&str]); 4] = [
+        (
+            |gateway| (gateway.locked_out, gateway.refuses_renewal) = (true, true),
+            "LOGIN_REQUIRED",
+            json!("invalid_grant"),
+            false,
+            &[METADATA, TOKEN, WHOAMI, TOKEN],
+        ),
+        (
+            |gateway| gateway.locked_out = true,
+            "LOGIN_REQUIRED",
+            Value::Null,
+            false,
+            &[METADATA, TOKEN, WHOAMI, TOKEN, WHOAMI],
+        ),
+        (
+            |gateway| gateway.roles = json!([demand(), supplier()]),
+            "ROLE_SELECTION_REQUIRED",
+            Value::Null,
+            true,
+            &[METADATA, TOKEN, WHOAMI],
+        ),
+        (
+            |gateway| gateway.roles = json!("unreadable"),
+            "INVALID_WHOAMI",
+            Value::Null,
+            true,
+            &[METADATA, TOKEN, WHOAMI],
+        ),
+    ];
+    for (change, error, oauth, logged_in, lines) in cases {
+        let mock = Mock::new();
+        mock.set(change);
+        let cli = Cli::new();
+        let value = cli.login(&mock, &[]).approve(&mock).finish(1);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], error);
+        assert_eq!(value["oauthError"], oauth);
+        assert_eq!(value["loggedIn"], logged_in, "{error}");
+        assert_eq!(mock.lines(), lines);
+        assert!(!cli.session_path().exists());
+    }
+}
+
+/// Guard of V421CLI-C4. The stored login knows the whole address of its server, so leaving out
+/// --server asks the same routes as naming it.
+#[test]
+fn the_stored_login_keeps_the_path_of_its_server() {
+    let mock = Mock::under("/base");
+    mock.set(|gateway| gateway.roles = json!([demand(), supplier()]));
+    let cli = Cli::new();
+    let value = cli.login(&mock, &[]).approve(&mock).finish(1);
+    assert_eq!(value["error"], "ROLE_SELECTION_REQUIRED");
+    let saved = cli.credentials();
+    assert_eq!(saved["server"], mock.url);
+    assert_eq!(
+        format!("{}/base", saved["origin"].as_str().unwrap()),
+        mock.url
+    );
+
+    let server = ["--server", mock.url.as_str()];
+    for command in [&["whoami"][..], &["sync", "--role", "supplier"]] {
+        let [named, omitted] = [&server[..], &[]].map(|server| {
+            let _ = fs::remove_file(cli.session_path());
+            mock.forget();
+            let value = cli.run(&[command, server].concat(), 0);
+            (value, mock.lines())
+        });
+        assert_eq!(named, omitted);
+        assert_eq!(omitted.0["server"], mock.url);
+        assert!(omitted.1.iter().all(|line| line.contains(" /base/")));
+    }
+    fs::remove_file(cli.session_path()).unwrap();
+    let status = cli.mcp(&[("gearup.switch_context", json!({"role":"supplier"}))]);
+    assert_eq!(status[0]["supplier"], "SUP001", "{}", status[0]);
+
+    // The address is no way around the origin that the tokens are bound to.
+    fs::remove_file(cli.session_path()).unwrap();
+    let other = Mock::under("/base");
+    cli.edit_credentials("server", json!(other.url));
+    assert_eq!(cli.run(&["whoami"], 1)["error"], "INVALID_CREDENTIALS");
+    assert!(other.lines().is_empty());
+}
+
+/// Guard of V421CLI-C5. Runs the command that the README gives for ROLE_SELECTION_REQUIRED.
+#[test]
+fn the_documented_role_recovery_command_runs() {
+    let readme = include_str!("../../../README.md");
+    let advice = readme
+        .lines()
+        .find(|line| line.contains("`login` keeps the login and fails"))
+        .unwrap();
+    let documented = advice
+        .split('`')
+        .find(|code| code.starts_with("sync "))
+        .unwrap();
+    assert_eq!(documented, "sync --role <role>");
+    let command = documented.replace("<role>", "supplier");
+
+    for base in ["", "/base"] {
+        let mock = Mock::under(base);
+        mock.set(|gateway| gateway.roles = json!([demand(), supplier()]));
+        let cli = Cli::new();
+        let value = cli.login(&mock, &[]).approve(&mock).finish(1);
+        assert_eq!(value["error"], "ROLE_SELECTION_REQUIRED");
+        let value = cli.run(&command.split(' ').collect::<Vec<_>>(), 0);
+        assert_eq!(value["role"], "supplier");
+        assert_eq!(value["server"], mock.url);
+    }
+    // Without a login, a session or GEARUP_SERVER there is no server to fall back to.
+    let error = Cli::new().run(&["sync", "--role", "supplier"], 1);
+    assert_eq!(error["error"], "SERVER_REQUIRED");
 }

@@ -1,4 +1,10 @@
-use crate::{Result, credentials::missing, read_file, registry_sync::Manifest, whoami::WhoAmI};
+use crate::{
+    Result,
+    credentials::{self, missing},
+    read_file,
+    registry_sync::Manifest,
+    whoami::WhoAmI,
+};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -224,6 +230,19 @@ pub(crate) fn path() -> Result<PathBuf> {
         .ok_or("SESSION_PATH_REQUIRED".into())
 }
 
+/// Creates the folder for the session file.
+pub(crate) fn prepare() -> Result<PathBuf> {
+    let path = path()?;
+    fs::create_dir_all(folder(&path)).map_err(|_| "SESSION_DIRECTORY_FAILED")?;
+    Ok(path)
+}
+
+fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Locks a stable sibling inode. The data file itself is replaced by rename.
 fn lock(path: &Path) -> Result<File> {
     let mut lock_path = path.as_os_str().to_owned();
@@ -246,14 +265,59 @@ pub(crate) fn remove() -> Result<()> {
         return Ok(());
     }
     let _held = lock(&path)?;
-    match fs::remove_file(&path) {
+    delete(&path)
+}
+
+fn delete(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err("SESSION_REMOVE_FAILED".into()),
         _ => Ok(()),
     }
 }
 
+fn replace(path: &Path, content: &impl Serialize) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(folder(path)).map_err(|_| "SESSION_CREATE_FAILED")?;
+    serde_json::to_writer(&mut tmp, content).map_err(|_| "SESSION_WRITE_FAILED")?;
+    tmp.flush()
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| "SESSION_WRITE_FAILED")?;
+    tmp.persist(path).map_err(|_| "SESSION_REPLACE_FAILED")?;
+    Ok(())
+}
+
+/// All that stays of a session when another sign-in takes its place.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Pin {
+    /// Belongs to GEARUP_TOKEN and not to the account that signed in.
+    token_origin: String,
+}
+
+/// Stores another login through `store` and returns what was there before. The role, scope, choices
+/// and manifest belong to the previous account, so they go first and never meet the new login. The
+/// lock puts every other save before or after both steps.
+pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<Snapshot> {
+    let path = prepare()?;
+    let _held = lock(&path)?;
+    let previous = Snapshot::read()?;
+    match previous.saved_origin() {
+        Some(token_origin) => replace(&path, &Pin { token_origin })?,
+        None => delete(&path)?,
+    }
+    store()?;
+    Ok(previous)
+}
+
+/// The session file and the sign-in at one moment. A session is only saved while both are still the
+/// same, so what one account was told is never saved for another.
 #[derive(PartialEq)]
-pub(crate) enum Snapshot {
+pub(crate) struct Snapshot {
+    file: SessionFile,
+    login: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum SessionFile {
     Missing,
     Bytes(Vec<u8>),
     // Permissions or the size limit can prevent a bounded read. Never trust
@@ -268,31 +332,30 @@ pub(crate) enum Snapshot {
 
 impl Snapshot {
     pub(crate) fn read() -> Result<Self> {
-        let p = path()?;
-        let meta = match fs::metadata(&p) {
-            Ok(meta) if meta.is_file() => meta,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
-            _ => return Err("SESSION_UNAVAILABLE".into()),
-        };
-        if let Ok(bytes) = read_file(&p, 12 * 1024 * 1024) {
-            return Ok(Self::Bytes(bytes));
-        }
-        Ok(Self::Unreadable {
-            len: meta.len(),
-            modified: meta.modified().map_err(|_| "SESSION_UNAVAILABLE")?,
-            #[cfg(unix)]
-            identity: {
-                use std::os::unix::fs::MetadataExt;
-                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
-            },
+        Ok(Self {
+            file: SessionFile::read()?,
+            login: credentials::login_id(),
         })
     }
 
+    fn pin(&self) -> Option<Pin> {
+        match &self.file {
+            SessionFile::Bytes(bytes) => serde_json::from_slice(bytes).ok(),
+            _ => None,
+        }
+    }
+
+    /// Whether nothing is synced. A file that is damaged does not count as nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.file == SessionFile::Missing || self.pin().is_some()
+    }
+
     pub(crate) fn session(&self, role: Option<Role>) -> Result<Option<Session>> {
-        let bytes = match self {
-            Self::Missing => return Ok(None),
-            Self::Unreadable { .. } => return Err("SESSION_UNAVAILABLE".into()),
-            Self::Bytes(bytes) => bytes,
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let SessionFile::Bytes(bytes) = &self.file else {
+            return Err("SESSION_UNAVAILABLE".into());
         };
         let mut session: Session = serde_json::from_slice(bytes).map_err(|_| "INVALID_SESSION")?;
         if role.is_some_and(|r| r != session.role) {
@@ -312,7 +375,33 @@ impl Snapshot {
     }
 
     pub(crate) fn saved_origin(&self) -> Option<String> {
-        self.session(None).ok().flatten()?.token_origin
+        match self.pin() {
+            Some(pin) => Some(pin.token_origin),
+            None => self.session(None).ok().flatten()?.token_origin,
+        }
+    }
+}
+
+impl SessionFile {
+    fn read() -> Result<Self> {
+        let p = path()?;
+        let meta = match fs::metadata(&p) {
+            Ok(meta) if meta.is_file() => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::Missing),
+            _ => return Err("SESSION_UNAVAILABLE".into()),
+        };
+        if let Ok(bytes) = read_file(&p, 12 * 1024 * 1024) {
+            return Ok(Self::Bytes(bytes));
+        }
+        Ok(Self::Unreadable {
+            len: meta.len(),
+            modified: meta.modified().map_err(|_| "SESSION_UNAVAILABLE")?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
     }
 }
 
@@ -334,12 +423,7 @@ impl Session {
     }
 
     pub(crate) fn save(&mut self, expected: Option<&Snapshot>) -> Result<()> {
-        let path = path()?;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        fs::create_dir_all(dir).map_err(|_| "SESSION_DIRECTORY_FAILED")?;
+        let path = prepare()?;
         let _held = lock(&path)?;
         let current = Snapshot::read()?;
         if let Some(expected) = expected {
@@ -361,13 +445,7 @@ impl Session {
             self.available_context = saved.and_then(|s| s.available_context);
             crate::remote_bridge::pinned_token(&self.server, self.token_origin.as_deref())?;
         }
-        let mut tmp = NamedTempFile::new_in(dir).map_err(|_| "SESSION_CREATE_FAILED")?;
-        serde_json::to_writer(&mut tmp, self).map_err(|_| "SESSION_WRITE_FAILED")?;
-        tmp.flush()
-            .and_then(|_| tmp.as_file().sync_all())
-            .map_err(|_| "SESSION_WRITE_FAILED")?;
-        tmp.persist(path).map_err(|_| "SESSION_REPLACE_FAILED")?;
-        Ok(())
+        replace(&path, self)
     }
 }
 

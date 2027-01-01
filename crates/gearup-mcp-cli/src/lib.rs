@@ -128,6 +128,7 @@ pub fn failure(error: impl Into<Error>) -> Value {
         "REMOTE_SHA256_MISMATCH" => {
             "The installer does not match the announced SHA-256. Nothing was saved"
         }
+        "SERVER_REQUIRED" => "Name the server with --server <url>, or run 'gearup login' first",
         "SWITCH_TARGET_REQUIRED" => {
             "Name a role, company, supplier, lane or delegated workspace to switch to"
         }

@@ -4,7 +4,7 @@ use crate::{
     credentials::{self, Credentials},
     failure, registry_sync, remote_app,
     remote_bridge::{body, client, origin_of, server_url, url},
-    session::{self, Role},
+    session::{self, Role, Snapshot},
 };
 use axum::{
     Router,
@@ -189,8 +189,12 @@ pub(crate) async fn renew(stale: Credentials) -> Result<Credentials> {
 async fn renew_stored(stale: Credentials) -> Result<Credentials> {
     let held = credentials::lock().await?;
     let mut login = Credentials::for_origin(&stale.origin)?.ok_or("LOGIN_REQUIRED")?;
+    if login.login_id != stale.login_id {
+        // The user signed in again. The request was made for the account before.
+        return Err("SESSION_CHANGED".into());
+    }
     if login.access_token != stale.access_token {
-        // Another request or process renewed it, or the user signed in again.
+        // Another request or process renewed it.
         return Ok(login);
     }
     let refresh_token = login.refresh_token.as_deref().ok_or("LOGIN_REQUIRED")?;
@@ -229,15 +233,16 @@ impl Expected {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.into_owned())
         };
+        // Without the state, neither a code nor an error says anything about this login.
+        let state = find("state").unwrap_or_default();
+        if !bool::from(state.as_bytes().ct_eq(self.state.as_bytes())) {
+            return Err("LOGIN_STATE_MISMATCH".into());
+        }
         if let Some(code) = find("error") {
             return Err(Error::OAuth {
                 reason: "LOGIN_DENIED",
                 code: known_code(&code),
             });
-        }
-        let state = find("state").unwrap_or_default();
-        if !bool::from(state.as_bytes().ct_eq(self.state.as_bytes())) {
-            return Err("LOGIN_STATE_MISMATCH".into());
         }
         find("code")
             .filter(|code| !code.is_empty())
@@ -305,9 +310,10 @@ async fn callback(State(expected): State<Arc<Expected>>, RawQuery(query): RawQue
     }
 }
 
-/// Lets the user sign in with the browser and stores the tokens.
-async fn authorize(server: &str, open_browser: bool, wait: Duration) -> Result<()> {
+/// Lets the user sign in with the browser and stores the tokens. Returns the session they replaced.
+async fn authorize(server: &str, open_browser: bool, wait: Duration) -> Result<Snapshot> {
     credentials::prepare()?;
+    session::prepare()?;
     let metadata = Metadata::discover(server).await?;
     let (state, verifier) = (random()?, random()?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -370,7 +376,7 @@ async fn exchange(
     code: &str,
     redirect_uri: &str,
     verifier: &str,
-) -> Result<()> {
+) -> Result<Snapshot> {
     let grant = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -380,6 +386,8 @@ async fn exchange(
     ];
     let reply = request_tokens(&metadata.token_endpoint, &grant, "LOGIN_EXCHANGE_FAILED").await?;
     let login = Credentials {
+        login_id: random()?,
+        server: server.to_owned(),
         origin: origin_of(server)?,
         token_endpoint: metadata.token_endpoint.clone(),
         client_id: CLIENT_ID.to_owned(),
@@ -387,22 +395,27 @@ async fn exchange(
         refresh_token: reply.refresh_token,
         expires_at_epoch_secs: credentials::now().saturating_add(reply.expires_in),
     };
-    login.save(&credentials::lock().await?)
+    let held = credentials::lock().await?;
+    session::replace_login(|| login.save(&held))
 }
 
 /// Signs in, then syncs the account's role and scope. If only the sync fails, the login stays and
-/// the answer says both.
+/// the answer says both. `loggedIn` is false if the server turned the new login itself down.
 pub(crate) async fn login(server: &str, options: LoginOptions) -> Result<Value> {
     if env::var_os("GEARUP_TOKEN").is_some() {
         // Every request would keep using that token, so the login would seem to have no effect.
         return Err("TOKEN_ENV_CONFLICT".into());
     }
     let server = server_url(server)?;
-    authorize(&server, options.open_browser, options.wait).await?;
-    let mut value = registry_sync::sign_in(&server, options.role)
+    let previous = authorize(&server, options.open_browser, options.wait).await?;
+    let mut value = registry_sync::sign_in(&server, options.role, &previous)
         .await
         .unwrap_or_else(failure);
-    value["loggedIn"] = json!(true);
+    let refused = matches!(
+        value["error"].as_str(),
+        Some("LOGIN_REQUIRED" | "MCP_UNAUTHENTICATED" | "HTTP_401")
+    );
+    value["loggedIn"] = json!(!refused);
     value["server"] = json!(server);
     Ok(value)
 }

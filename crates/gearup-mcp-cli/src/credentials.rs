@@ -21,6 +21,10 @@ const LOCK_ATTEMPTS: u32 = 800;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Credentials {
+    /// Names this sign-in. A renewal keeps it, and another sign-in gets another one.
+    pub(crate) login_id: String,
+    /// The address the user signed in to, with its path. Tokens are bound to `origin`, not to this.
+    pub(crate) server: String,
     /// The only origin that may receive these tokens.
     pub(crate) origin: String,
     pub(crate) token_endpoint: String,
@@ -133,8 +137,11 @@ impl Credentials {
         }
         let bytes = read_file(&path, FILE_LIMIT).map_err(|_| "CREDENTIALS_UNAVAILABLE")?;
         let login: Self = serde_json::from_slice(&bytes).map_err(|_| "INVALID_CREDENTIALS")?;
-        // An edited file must not send the refresh token somewhere else.
-        if !origin_of(&login.token_endpoint).is_ok_and(|origin| origin == login.origin) {
+        // An edited file must not send the tokens somewhere else.
+        if ![&login.token_endpoint, &login.server]
+            .into_iter()
+            .all(|address| origin_of(address).is_ok_and(|origin| origin == login.origin))
+        {
             return Err("INVALID_CREDENTIALS".into());
         }
         Ok(Some(login))
@@ -174,7 +181,12 @@ pub(crate) fn login_server() -> Result<Option<String>> {
     if env::var_os("GEARUP_TOKEN").is_some() {
         return Ok(None);
     }
-    Ok(Credentials::load()?.map(|login| login.origin))
+    Ok(Credentials::load()?.map(|login| login.server))
+}
+
+/// Which sign-in is stored now, if a usable one is.
+pub(crate) fn login_id() -> Option<String> {
+    Some(Credentials::load().ok()??.login_id)
 }
 
 /// Deletes the stored login, even one that can no longer be read.

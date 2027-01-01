@@ -54,11 +54,14 @@ cargo run --locked -p gearup-mcp-cli -- logout
 - The tokens are kept in `GEARUP_CREDENTIALS_FILE`, or else in `credentials.json` beside the session file (`~/.gearup`), with mode `0600` on Unix. No command prints them. A new folder and `~/.gearup` get mode `0700`. Another existing folder keeps its mode, but is refused if everybody can write to it.
 - A stored login is only used for the origin that issued it, and only while `GEARUP_TOKEN` is not set. `login` fails with `TOKEN_ENV_CONFLICT` while that variable is set.
 - A token is renewed within 60 seconds of its end, or once after a `401`. If the server refuses, the command fails with `LOGIN_REQUIRED`. If the server cannot be reached or has a fault, the login is kept and the error says so (`NETWORK_ERROR`, `HTTP_503`).
-- If the account has several roles and no default, `login` keeps the login and fails with `ROLE_SELECTION_REQUIRED`. Then run `sync --role <role>`.
+- If the account has several roles and no default, `login` keeps the login and fails with `ROLE_SELECTION_REQUIRED`. Then run `sync --role <role>`. It uses the server of the login, including its path.
+- If only the sync after a sign-in fails, the answer has `loggedIn: true`. It is `false` if the server turns the new login itself down.
+- A new login replaces the session. The role, scope, cached choices and manifest of the previous account are deleted before the new tokens are stored. Only the origin that `GEARUP_TOKEN` is pinned to stays. An access cap returns if that sign-in syncs the same company.
 - `logout` deletes the local files. It does not revoke the tokens on the server.
 
 ## Roles and Scopes
 
+- `--server` is optional for `sync`. Without it, `sync` uses the server of the session, then `GEARUP_SERVER`, then the server of the stored login. If there is none, it fails with `SERVER_REQUIRED`.
 - `--role` is optional for `sync` and `mcp`. Without it, `sync` asks `GET /api/mcp/whoami`. If the account has several roles and no default, it fails with `ROLE_SELECTION_REQUIRED` and lists them. Several companies or lanes with none active give `SCOPE_SELECTION_REQUIRED`.
 - `mcp --role <role>` pins the server: every other role fails with `CROSS_ROLE_FORBIDDEN`. Without `--role`, the server follows the current session, and agents can use `gearup.whoami` and `gearup.switch_context`.
 - If there is no session yet, an MCP server without `--role` signs in on first use with the stored login, or from `GEARUP_SERVER`, `GEARUP_TOKEN` and `GEARUP_TOKEN_ORIGIN`.

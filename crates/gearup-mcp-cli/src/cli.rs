@@ -67,7 +67,9 @@ fn command() -> Command {
             Command::new("sync")
                 .about("Cache a role manifest from the gateway or an exported file")
                 .arg(role("Detected from the account or the manifest file if omitted"))
-                .arg(option("server").required(true))
+                .arg(option("server").help(
+                    "Uses the synced server, GEARUP_SERVER or the server of the login if omitted",
+                ))
                 .arg(option("manifest-file").value_parser(value_parser!(PathBuf))),
         ))
         .subcommand(
@@ -227,7 +229,7 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
     }
     if name == "sync" {
         return sync(
-            arg(m, "server").unwrap(),
+            arg(m, "server"),
             m.get_one::<Role>("role").copied(),
             Scope::from_arg_matches(m).map_err(|_| "INVALID_SCOPE")?,
             m.get_one::<PathBuf>("manifest-file").map(|p| p.as_path()),
