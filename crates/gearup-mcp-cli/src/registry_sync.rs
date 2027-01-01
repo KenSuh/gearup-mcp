@@ -1,11 +1,32 @@
 use crate::{
-    Result, field, local_engines, read_file, remote_bridge,
-    session::{self, Role, Scope, Session, Snapshot},
+    Error, Result, failure, field, local_engines, read_file, remote_bridge,
+    session::{self, Role, Scope, Session, Snapshot, SwitchTarget},
+    whoami::WhoAmI,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, env, path::Path};
+
+/// Who runs an operation. MCP callers are confined to GEARUP_FILE_ROOT and may be pinned to a role.
+#[derive(Clone, Copy)]
+pub enum Caller {
+    Cli,
+    Mcp { pinned: Option<Role> },
+}
+
+impl Caller {
+    fn is_mcp(self) -> bool {
+        matches!(self, Self::Mcp { .. })
+    }
+
+    fn pinned(self) -> Option<Role> {
+        match self {
+            Self::Cli => None,
+            Self::Mcp { pinned } => pinned,
+        }
+    }
+}
 
 #[derive(PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -110,6 +131,12 @@ impl Manifest {
                     field(action, "byoAgentPhase")?,
                     "context_fetch" | "validate_save" | "agent_local" | "deterministic_infra"
                 )
+                || (role == Role::Demand
+                    && !action["demandScope"].is_null()
+                    && !matches!(
+                        action["demandScope"].as_str(),
+                        Some("owner_only" | "owner_or_delegate")
+                    ))
                 || (role == Role::Supplier
                     && !matches!(
                         field(action, "supplierScope")?,
@@ -135,55 +162,329 @@ impl Manifest {
     }
 }
 
-pub async fn sync(server: &str, role: Role, scope: Scope, path: Option<&Path>) -> Result<Value> {
+fn manifest_role(bytes: &[u8]) -> Result<Role> {
+    let doc: Value = serde_json::from_slice(bytes).map_err(|_| "INVALID_MANIFEST")?;
+    Role::deserialize(&doc["role"]).map_err(|_| "INVALID_MANIFEST_ROLE".into())
+}
+
+pub async fn sync(
+    server: &str,
+    role: Option<Role>,
+    scope: Scope,
+    path: Option<&Path>,
+) -> Result<Value> {
     if let Some(path) = path {
         let server = remote_bridge::server_url(server)?;
-        scope.cookie(role)?;
+        if let Some(role) = role {
+            scope.cookie(role)?;
+        }
         let bytes = read_file(path, remote_bridge::MANIFEST_LIMIT)?;
+        let role = match role {
+            Some(role) => role,
+            None => manifest_role(&bytes)?,
+        };
+        scope.cookie(role)?;
         let mut session = Session {
             server,
             role,
             scope,
             token_origin: None,
             manifest: Manifest::parse(&bytes, role, true)?,
+            available_context: None,
         };
         session.save(None)?;
         return Ok(session::status(Some(&session), None));
     }
     let snapshot = Snapshot::read()?;
-    sync_session(server, role, scope, &snapshot, snapshot.saved_origin()).await
+    let saved_origin = snapshot.saved_origin();
+    let Some(role) = role else {
+        return connect(server, None, &scope, None, &snapshot, saved_origin).await;
+    };
+    let refresh = Refresh {
+        server,
+        role,
+        scope,
+        context: None,
+        recheck_access: false,
+    };
+    refresh.run(&snapshot, saved_origin).await
 }
 
-async fn sync_session(
+/// Resolves the role and scope through whoami, then caches that role's manifest.
+async fn connect(
     server: &str,
-    role: Role,
-    scope: Scope,
+    role: Option<Role>,
+    wanted: &Scope,
+    current: Option<&Session>,
     expected: &Snapshot,
     saved_origin: Option<String>,
 ) -> Result<Value> {
     let server = remote_bridge::server_url(server)?;
-    scope.cookie(role)?;
-    let (bytes, used_origin) =
-        remote_bridge::manifest(&server, role, &scope, saved_origin.as_deref()).await?;
+    let (who, _) = remote_bridge::whoami(&server, saved_origin.as_deref()).await?;
+    let role = who.choose_role(role)?;
+    let current = current.filter(|s| s.role == role).map(|s| &s.scope);
+    let scope = who.resolve(role, wanted, current)?;
+    let (manifest, used_origin) =
+        fetch_manifest(&server, role, &scope, saved_origin.as_deref()).await?;
     let mut session = Session {
         server,
         token_origin: used_origin.or(saved_origin),
         role,
         scope,
-        manifest: Manifest::parse(&bytes, role, false)?,
+        manifest,
+        available_context: Some(who.choices()),
     };
     session.save(Some(expected))?;
     Ok(session::status(Some(&session), None))
 }
 
+async fn fetch_manifest(
+    server: &str,
+    role: Role,
+    scope: &Scope,
+    saved_origin: Option<&str>,
+) -> Result<(Manifest, Option<String>)> {
+    let (bytes, used_origin) = remote_bridge::manifest(server, role, scope, saved_origin).await?;
+    Ok((Manifest::parse(&bytes, role, false)?, used_origin))
+}
+
+/// A sync whose role is already known. The manifest comes first, so gateways without whoami keep
+/// working. Whoami then only fills in what the caller left out.
+struct Refresh<'a> {
+    server: &'a str,
+    role: Role,
+    scope: Scope,
+    context: Option<WhoAmI>,
+    /// The access in `scope` was not stated by the user for this company, so look it up again.
+    recheck_access: bool,
+}
+
+impl Refresh<'_> {
+    async fn run(self, expected: &Snapshot, saved_origin: Option<String>) -> Result<Value> {
+        let server = remote_bridge::server_url(self.server)?;
+        self.scope.cookie(self.role)?;
+        let (manifest, used_origin) =
+            fetch_manifest(&server, self.role, &self.scope, saved_origin.as_deref()).await?;
+        let authenticated = used_origin.is_some();
+        let mut session = Session {
+            server,
+            token_origin: used_origin.or(saved_origin),
+            role: self.role,
+            scope: self.scope,
+            manifest,
+            available_context: self.context,
+        };
+        let mut warning = None;
+        if authenticated
+            && (self.recheck_access
+                || session.available_context.is_some()
+                || session.scope_incomplete())
+            && let Err(error) = session.complete_scope(self.recheck_access).await
+        {
+            warning = Some(failure(error)["error"].take());
+        }
+        session.save(Some(expected))?;
+        let mut status = session::status(Some(&session), None);
+        if let Some(warning) = warning {
+            status["whoamiWarning"] = warning;
+        }
+        Ok(status)
+    }
+}
+
+/// Switches role or scope. Everything not named stays as it is while the account still holds it.
+async fn switch(target: SwitchTarget, pinned: Option<Role>, snapshot: &Snapshot) -> Result<Value> {
+    if target == SwitchTarget::default() {
+        return Err("SWITCH_TARGET_REQUIRED".into());
+    }
+    if pinned.is_some() && target.role.is_some_and(|role| pinned != Some(role)) {
+        return Err("CROSS_ROLE_FORBIDDEN".into());
+    }
+    if target.lane_id.is_some() && target.lane.is_none() {
+        return Err("INVALID_SCOPE".into());
+    }
+    let session = snapshot.session(pinned)?;
+    let role = target.role.or(session.as_ref().map(|s| s.role)).or(pinned);
+    let wanted = Scope {
+        company: target.company,
+        supplier: target.supplier,
+        lane: target.lane,
+        lane_id: target.lane_id,
+        delegated_workspace: target.delegated_workspace,
+        ..Scope::default()
+    };
+    if let Some(role) = role {
+        wanted.cookie(role)?;
+    }
+    let server = known_server(session.as_ref())?;
+    let saved_origin = session.as_ref().and_then(|s| s.token_origin.clone());
+    connect(
+        &server,
+        role,
+        &wanted,
+        session.as_ref(),
+        snapshot,
+        saved_origin,
+    )
+    .await
+}
+
+pub async fn switch_context(target: SwitchTarget) -> Result<Value> {
+    switch(target, None, &Snapshot::read()?).await
+}
+
+fn known_server(session: Option<&Session>) -> Result<String> {
+    match session {
+        Some(session) => Ok(session.server.clone()),
+        None => env::var("GEARUP_SERVER").map_err(|_| "SYNC_REQUIRED".into()),
+    }
+}
+
+/// Lists the account's roles and scopes. Falls back to the list cached with the session when the
+/// gateway cannot be reached or has no whoami route.
+async fn describe_account(
+    server: &str,
+    session: Option<&Session>,
+    saved_origin: Option<&str>,
+) -> Result<Value> {
+    let server = remote_bridge::server_url(server)?;
+    let session = session.filter(|s| s.server == server);
+    let cached = session.and_then(|s| s.available_context.as_ref());
+    let (mut value, source, warning) = match remote_bridge::whoami(&server, saved_origin).await {
+        Ok((who, _)) => (json!(who), "gateway", None),
+        Err(Error::Local(reason)) if matches!(reason.as_str(), "NETWORK_ERROR" | "HTTP_404") => {
+            match cached {
+                Some(who) => (json!(who), "session", Some(reason)),
+                None => return Err(Error::Local(reason)),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    value["ok"] = json!(true);
+    value["source"] = json!(source);
+    value["server"] = json!(server);
+    value["active"] = json!(session.map(|s| json!({"role":s.role,"scope":s.scope})));
+    if let Some(warning) = warning {
+        value["whoamiWarning"] = json!(warning);
+    }
+    Ok(value)
+}
+
+pub async fn whoami(server: Option<&str>) -> Result<Value> {
+    let snapshot = Snapshot::read()?;
+    match server {
+        // Like a sync, an explicit server works without a usable session file.
+        Some(server) => {
+            let session = snapshot.session(None).ok().flatten();
+            describe_account(server, session.as_ref(), snapshot.saved_origin().as_deref()).await
+        }
+        None => whoami_for_session(None, &snapshot).await,
+    }
+}
+
+async fn whoami_for_session(pinned: Option<Role>, snapshot: &Snapshot) -> Result<Value> {
+    let session = snapshot.session(pinned)?;
+    let saved_origin = session.as_ref().and_then(|s| s.token_origin.as_deref());
+    describe_account(
+        &known_server(session.as_ref())?,
+        session.as_ref(),
+        saved_origin,
+    )
+    .await
+}
+
+/// First use of an MCP server without `--role`: signs in from the environment.
+async fn bootstrap() -> Result<()> {
+    let server = known_server(None)?;
+    if env::var_os("GEARUP_TOKEN").is_none() {
+        return Err("SYNC_REQUIRED".into());
+    }
+    match connect(
+        &server,
+        None,
+        &Scope::default(),
+        None,
+        &Snapshot::Missing,
+        None,
+    )
+    .await
+    {
+        // A concurrent request or process created the session first. Use that one.
+        Err(Error::Local(reason)) if reason == "SESSION_CHANGED" => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
 impl Session {
+    /// Whether whoami could tell this session something its scope does not say yet.
+    fn scope_incomplete(&self) -> bool {
+        let scope = &self.scope;
+        // An empty manifest has nothing that a scope could unlock.
+        self.actions().next().is_some()
+            && match self.role {
+                Role::Demand => scope.company.is_none() || scope.demand_access.is_none(),
+                Role::Supplier => scope.supplier.is_none() || scope.supplier_access.is_none(),
+                Role::Supporter => scope.lane_id.is_none(),
+                Role::Admin => false,
+            }
+    }
+
+    /// Fills the missing parts of the scope from whoami. On an error the scope stays usable.
+    async fn complete_scope(&mut self, recheck_access: bool) -> Result<()> {
+        let origin = self.token_origin.as_deref();
+        let (who, _) = remote_bridge::whoami(&self.server, origin).await?;
+        let mut wanted = self.scope.clone();
+        if recheck_access {
+            wanted.demand_access = None;
+            wanted.supplier_access = None;
+        }
+        let resolved = who
+            .choose_role(Some(self.role))
+            .and_then(|role| who.resolve(role, &wanted, None));
+        self.available_context = Some(who.choices());
+        let scope = match resolved {
+            Ok(scope) => scope,
+            Err(error) => {
+                self.scope = wanted;
+                return Err(error);
+            }
+        };
+        // The gateway lists actions per scope, so a newly selected scope needs its own manifest.
+        if scope.cookie(self.role)? != self.scope.cookie(self.role)?
+            || scope.delegated_workspace != self.scope.delegated_workspace
+        {
+            (self.manifest, _) = fetch_manifest(&self.server, self.role, &scope, origin).await?;
+        }
+        self.scope = scope;
+        Ok(())
+    }
+
+    /// True if the session's access came from whoami rather than from a narrower user choice.
+    fn access_is_derived(&self) -> bool {
+        let access = self
+            .scope
+            .demand_access
+            .as_deref()
+            .or(self.scope.supplier_access.as_deref());
+        self.available_context
+            .as_ref()
+            .is_some_and(|who| who.granted_access(self.role, &self.scope) == access)
+    }
+
     fn check_scope(&self, action: &Value) -> Result<()> {
+        // Sessions saved before demand access existed do not know it. The gateway still enforces it.
+        if action["demandScope"] == "owner_only"
+            && self.scope.demand_access.as_deref() == Some("delegate")
+        {
+            return Err("OWNER_REQUIRED".into());
+        }
         if action["supplierScope"] == "owner_only"
             && self.scope.supplier_access.as_deref() != Some("owner")
         {
             return Err("OWNER_REQUIRED".into());
         }
         let lane = self.scope.lane.as_deref();
+        // `pending_enrollment` is never a required lane, so it only passes the first arm.
         let allowed = match action["supporterLaneScope"].as_str() {
             None | Some("any_supporter") => true,
             Some("head_or_individual_business") => {
@@ -286,19 +587,30 @@ impl Session {
             }
             _ => return Ok(result),
         }
-        sync_session(
-            &self.server,
-            self.role,
+        // The old access belonged to the old company. Prefer what is known about the new one.
+        if let Some(access) = self
+            .available_context
+            .as_ref()
+            .and_then(|who| who.granted_access(self.role, &scope))
+        {
+            match self.role {
+                Role::Demand => scope.demand_access = Some(access.into()),
+                _ => scope.supplier_access = Some(access.into()),
+            }
+        }
+        let refresh = Refresh {
+            server: &self.server,
+            role: self.role,
             scope,
-            snapshot,
-            self.token_origin.clone(),
-        )
-        .await?;
+            context: self.available_context.clone(),
+            recheck_access: true,
+        };
+        refresh.run(snapshot, self.token_origin.clone()).await?;
         Ok(result)
     }
 }
 
-pub async fn execute(name: &str, mut args: Value, role: Option<Role>) -> Result<Value> {
+pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Value> {
     if let Some(map) = args.as_object_mut() {
         for (alias, key) in [
             ("user_approved", "userApproved"),
@@ -316,33 +628,54 @@ pub async fn execute(name: &str, mut args: Value, role: Option<Role>) -> Result<
     if let Some(tool) = local_engines::TOOLS.iter().find(|t| t.name == name) {
         if let Some(path) = args.as_object_mut().and_then(|m| m.remove("input")) {
             let path =
-                local_engines::scoped_path(path.as_str().ok_or("INVALID_PATH")?, role.is_some())?;
+                local_engines::scoped_path(path.as_str().ok_or("INVALID_PATH")?, caller.is_mcp())?;
             local_engines::input_file(tool, &mut args, &path)?;
         }
         return tokio::task::spawn_blocking(move || local_engines::run(tool, args))
             .await
             .map_err(|_| "ENGINE_FAILED")?;
     }
-    let snapshot = Snapshot::read()?;
-    let session = snapshot.session(role)?;
+    let pinned = caller.pinned();
+    let mut snapshot = Snapshot::read()?;
+    match name {
+        "gearup.whoami" => return whoami_for_session(pinned, &snapshot).await,
+        "gearup.switch_context" => {
+            let target = serde_json::from_value(args).map_err(|_| "INVALID_SWITCH_TARGET")?;
+            return switch(target, pinned, &snapshot).await;
+        }
+        _ => {}
+    }
+    let mut sign_in_error = None;
+    if matches!(caller, Caller::Mcp { pinned: None }) && snapshot == Snapshot::Missing {
+        match bootstrap().await {
+            Ok(()) => snapshot = Snapshot::read()?,
+            Err(error) if name == "gearup.status" => sign_in_error = Some(failure(error)),
+            Err(error) => return Err(error),
+        }
+    }
+    let session = snapshot.session(pinned)?;
     if name == "gearup.status" {
-        return Ok(session::status(session.as_ref(), role));
+        let mut status = session::status(session.as_ref(), pinned);
+        if let Some(error) = sign_in_error {
+            status["syncError"] = error;
+        }
+        return Ok(status);
     }
     let session = session.ok_or("SYNC_REQUIRED")?;
     match name {
         "gearup.sync" => {
-            sync_session(
-                &session.server,
-                session.role,
-                session.scope.clone(),
-                &snapshot,
-                session.token_origin.clone(),
-            )
-            .await
+            let refresh = Refresh {
+                server: &session.server,
+                role: session.role,
+                scope: session.scope.clone(),
+                context: session.available_context.clone(),
+                recheck_access: session.access_is_derived(),
+            };
+            refresh.run(&snapshot, session.token_origin.clone()).await
         }
         "gearup.watch" => remote_bridge::next_event(&session).await,
         "gearup.discover_actions" => Ok(session.discover(&args)),
-        "gearup.run_action" => session.run_action(args, role.is_some(), &snapshot).await,
+        "gearup.run_action" => session.run_action(args, caller.is_mcp(), &snapshot).await,
         "catalog.list_taxonomies" => {
             let kind = field(&args, "kind")?;
             remote_bridge::call(&session, name, json!({"kind":kind})).await

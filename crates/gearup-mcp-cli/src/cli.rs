@@ -2,9 +2,9 @@ use crate::{
     Result, failure,
     local_engines::TOOLS,
     mcp_server,
-    registry_sync::{execute, sync},
+    registry_sync::{Caller, execute, switch_context, sync, whoami},
     remote_bridge,
-    session::{Role, Scope, Session},
+    session::{Role, Scope, Session, SwitchTarget},
 };
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, value_parser};
 use serde_json::{Value, json};
@@ -19,10 +19,8 @@ use std::{
 fn option(key: &'static str) -> Arg {
     Arg::new(key).long(key)
 }
-fn role() -> Arg {
-    option("role")
-        .required(true)
-        .value_parser(value_parser!(Role))
+fn role(help: &'static str) -> Arg {
+    option("role").value_parser(value_parser!(Role)).help(help)
 }
 fn input() -> Arg {
     option("input-json").help("JSON object of parameters for this operation")
@@ -34,7 +32,7 @@ fn group(name: &'static str) -> Command {
 fn command() -> Command {
     let mut root = group("gearup")
         .about("Run local GearUp engines and role-scoped gateway actions")
-        .after_help("Set GEARUP_TOKEN and GEARUP_TOKEN_ORIGIN (scheme, host and port) for initial gateway authentication or a change of origin. GEARUP_SESSION_FILE overrides ~/.gearup/session.json. MCP file inputs require GEARUP_FILE_ROOT. HTTP MCP uses GEARUP_MCP_HTTP_SECRET or a generated Bearer secret printed to stderr. Use --input-json for operation parameters.")
+        .after_help("Set GEARUP_TOKEN and GEARUP_TOKEN_ORIGIN (scheme, host and port) for initial gateway authentication or a change of origin. An MCP server without --role signs in on first use when GEARUP_SERVER is also set. GEARUP_SESSION_FILE overrides ~/.gearup/session.json. MCP file inputs require GEARUP_FILE_ROOT. HTTP MCP uses GEARUP_MCP_HTTP_SECRET or a generated Bearer secret printed to stderr. Use --input-json for operation parameters.")
         .version(env!("CARGO_PKG_VERSION"))
         .arg(
             option("json")
@@ -46,9 +44,18 @@ fn command() -> Command {
         .subcommand(Scope::augment_args(
             Command::new("sync")
                 .about("Cache a role manifest from the gateway or an exported file")
-                .arg(role())
+                .arg(role("Detected from the account or the manifest file if omitted"))
                 .arg(option("server").required(true))
                 .arg(option("manifest-file").value_parser(value_parser!(PathBuf))),
+        ))
+        .subcommand(
+            Command::new("whoami")
+                .about("List the account's roles, companies, access, lanes and workspaces")
+                .arg(option("server").help("Uses the synced server if omitted")),
+        )
+        .subcommand(SwitchTarget::augment_args(
+            Command::new("switch")
+                .about("Switch role, company, supplier, lane or workspace and sync its manifest"),
         ))
         .subcommand(
             group("actions")
@@ -74,7 +81,7 @@ fn command() -> Command {
         .subcommand(
             Command::new("mcp")
                 .about("Serve MCP over stdio or loopback HTTP at /mcp")
-                .arg(role())
+                .arg(role("Pin the server to one role. Follows the synced role if omitted"))
                 .arg(
                     option("transport")
                         .default_value("stdio")
@@ -152,16 +159,23 @@ fn object(m: &ArgMatches) -> Result<Value> {
 
 async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
     if name == "status" {
-        return execute("gearup.status", json!({}), None).await;
+        return execute("gearup.status", json!({}), Caller::Cli).await;
     }
     if name == "sync" {
         return sync(
             arg(m, "server").unwrap(),
-            *m.get_one::<Role>("role").unwrap(),
+            m.get_one::<Role>("role").copied(),
             Scope::from_arg_matches(m).map_err(|_| "INVALID_SCOPE")?,
             m.get_one::<PathBuf>("manifest-file").map(|p| p.as_path()),
         )
         .await;
+    }
+    if name == "whoami" {
+        return whoami(arg(m, "server")).await;
+    }
+    if name == "switch" {
+        let target = SwitchTarget::from_arg_matches(m).map_err(|_| "INVALID_SCOPE")?;
+        return switch_context(target).await;
     }
     let (op, args) = m.subcommand().ok_or("INVALID_COMMAND")?;
     let mut data = object(args)?;
@@ -213,7 +227,7 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
             format!("{name}.{}", op.replace('-', "_"))
         }
     };
-    execute(&tool, data, None).await
+    execute(&tool, data, Caller::Cli).await
 }
 
 fn usage_error(err: clap::Error) -> Value {
@@ -282,7 +296,7 @@ async fn dispatch(matches: ArgMatches) -> Result<Option<Value>> {
     match name {
         "mcp" => {
             mcp_server::serve(
-                *args.get_one::<Role>("role").unwrap(),
+                args.get_one::<Role>("role").copied(),
                 arg(args, "transport") == Some("http"),
                 *args.get_one::<SocketAddr>("bind").unwrap(),
             )

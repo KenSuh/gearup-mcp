@@ -1,6 +1,7 @@
 use crate::{
     Error, Result,
     session::{Role, Scope, Session},
+    whoami::WhoAmI,
 };
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde_json::{Value, json};
@@ -9,6 +10,7 @@ use std::{env, net::IpAddr, time::Duration};
 pub const MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_TOOL_RESPONSE_BYTES: usize = 68 * 1024 * 1024;
 const ERROR_LIMIT: usize = 1024 * 1024;
+const WHOAMI_LIMIT: usize = 1024 * 1024;
 const TRANSFER_LIMIT: usize = 96 * 1024 * 1024;
 
 fn url(value: &str) -> Result<Url> {
@@ -76,16 +78,15 @@ pub(crate) fn credentials(server: &str, saved: Option<&str>) -> Result<Option<(S
     Ok(Some((token, pin.to_owned())))
 }
 
-fn gateway(
+/// Builds a request that carries the token only to its pinned origin.
+fn authorized(
     server: &str,
     token_origin: Option<&str>,
-    role: Role,
-    scope: &Scope,
-    suffix: &str,
+    path: &str,
     post: bool,
 ) -> Result<(RequestBuilder, Option<String>)> {
     let auth = credentials(server, token_origin)?;
-    let endpoint = format!("{}/mcp/{}{}", server_url(server)?, role.name(), suffix);
+    let endpoint = format!("{}{path}", server_url(server)?);
     let mut req = if post {
         client()?.post(endpoint)
     } else {
@@ -97,7 +98,30 @@ fn gateway(
     } else {
         None
     };
+    Ok((req, used_origin))
+}
+
+fn gateway(
+    server: &str,
+    token_origin: Option<&str>,
+    role: Role,
+    scope: &Scope,
+    suffix: &str,
+    post: bool,
+) -> Result<(RequestBuilder, Option<String>)> {
+    let path = format!("/mcp/{}{suffix}", role.name());
+    let (mut req, used_origin) = authorized(server, token_origin, &path, post)?;
     if let Some(cookie) = scope.cookie(role)? {
+        // The gateway reads the scope header first and falls back to the cookie.
+        let header = match role {
+            Role::Demand => Some("x-gearup-active-tenant"),
+            Role::Supplier => Some("x-gearup-active-supplier"),
+            Role::Supporter => Some("x-gearup-supporter-lane"),
+            Role::Admin => None,
+        };
+        if let (Some(header), Some((_, id))) = (header, cookie.split_once('=')) {
+            req = req.header(header, id);
+        }
         req = req.header("cookie", cookie);
     }
     if let Some(id) = &scope.delegated_workspace {
@@ -135,6 +159,13 @@ async fn body(mut res: Response, limit: usize) -> Result<Vec<u8>> {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+pub async fn whoami(server: &str, token_origin: Option<&str>) -> Result<(WhoAmI, Option<String>)> {
+    let (request, used_origin) = authorized(server, token_origin, "/api/mcp/whoami", false)?;
+    let response = send(request.timeout(Duration::from_secs(30))).await?;
+    let who = WhoAmI::parse(&body(response, WHOAMI_LIMIT).await?)?;
+    Ok((who, used_origin))
 }
 
 pub async fn manifest(

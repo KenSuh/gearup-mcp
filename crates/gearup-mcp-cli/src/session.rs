@@ -1,4 +1,4 @@
-use crate::{Result, read_file, registry_sync::Manifest};
+use crate::{Result, read_file, registry_sync::Manifest, whoami::WhoAmI};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,16 +30,28 @@ impl Role {
     }
 }
 
+/// Supporter lanes a session can hold. Enrollment that is pending or has ended only reaches
+/// `any_supporter` actions.
+pub const LANES: [&str; 4] = [
+    "association_head",
+    "association_member",
+    "individual_or_business",
+    "pending_enrollment",
+];
+
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
 #[serde(rename_all = "camelCase")]
 pub struct Scope {
     #[arg(long, alias = "tenant-id")]
     pub company: Option<String>,
+    #[arg(long, value_parser = ["owner", "delegate"])]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demand_access: Option<String>,
     #[arg(long, alias = "active-supplier-code")]
     pub supplier: Option<String>,
     #[arg(long,value_parser=["owner","staff"])]
     pub supplier_access: Option<String>,
-    #[arg(long,alias="supporter-lane",value_parser=["association_head","association_member","individual_or_business"])]
+    #[arg(long, alias = "supporter-lane", value_parser = LANES)]
     pub lane: Option<String>,
     #[arg(
         long,
@@ -53,7 +65,7 @@ pub struct Scope {
 
 impl Scope {
     pub fn cookie(&self, role: Role) -> Result<Option<String>> {
-        if (self.company.is_some() && role != Role::Demand)
+        if ((self.company.is_some() || self.demand_access.is_some()) && role != Role::Demand)
             || ((self.supplier.is_some() || self.supplier_access.is_some())
                 && role != Role::Supplier)
             || ((self.lane.is_some()
@@ -94,6 +106,28 @@ impl Scope {
     }
 }
 
+/// What `gearup switch` and `gearup.switch_context` can change.
+#[derive(Default, PartialEq, Deserialize, clap::Args)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwitchTarget {
+    #[arg(long, help = "Role to switch to. Keeps the current role if omitted")]
+    pub role: Option<Role>,
+    #[arg(long, alias = "tenant-id")]
+    pub company: Option<String>,
+    #[arg(long, alias = "active-supplier-code")]
+    pub supplier: Option<String>,
+    #[arg(long, alias = "supporter-lane", value_parser = LANES)]
+    pub lane: Option<String>,
+    #[arg(
+        long,
+        requires = "lane",
+        help = "Needed only if you have several lanes of that kind"
+    )]
+    pub lane_id: Option<String>,
+    #[arg(long, help = "Delegated supplier workspace ID for a supporter")]
+    pub delegated_workspace: Option<String>,
+}
+
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
@@ -103,6 +137,9 @@ pub struct Session {
     pub role: Role,
     pub scope: Scope,
     pub manifest: Manifest,
+    /// Roles and scopes the account could switch to when the gateway last listed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_context: Option<WhoAmI>,
 }
 
 fn path() -> Result<PathBuf> {
@@ -217,9 +254,11 @@ pub fn status(session: Option<&Session>, role: Option<Role>) -> Value {
     let scope = session.map(|s| &s.scope);
     json!({"ok":true,"role":session.map(|s|s.role).or(role),"server":session.map(|s|&s.server),
         "company":scope.and_then(|s|s.company.as_ref()),"supplier":scope.and_then(|s|s.supplier.as_ref()),
+        "demandAccess":scope.and_then(|s|s.demand_access.as_ref()),
         "supporterLane":scope.and_then(|s|s.lane.as_ref()),"laneId":scope.and_then(|s|s.lane_id.as_ref()),
         "supplierAccess":scope.and_then(|s|s.supplier_access.as_ref()),
         "delegatedWorkspace":scope.and_then(|s|s.delegated_workspace.as_ref()),
         "manifestSha256":session.map(|s|&s.manifest.sha256),
+        "availableContext":session.and_then(|s|s.available_context.as_ref()),
         "localEngines":["gearup-media","gearup-ooxml","gearup-floorplan","gearup-landing-validator"]})
 }

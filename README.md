@@ -19,15 +19,29 @@ Open-source Rust workspace providing the **GearUp Unified MCP CLI (`gearup`)** a
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# Sync a role manifest dynamically (no rebuild needed when platform actions/taxonomies evolve)
-cargo run --locked -p gearup-mcp-cli -- sync --role demand --server https://gearup.kr --manifest-sha256 <sha256>
+# Sign in. The token is only ever sent to GEARUP_TOKEN_ORIGIN.
+export GEARUP_TOKEN=<token> GEARUP_TOKEN_ORIGIN=https://gearup.kr
+
+# Detect the role and company, then sync that role's manifest (no rebuild needed when platform actions/taxonomies evolve)
+cargo run --locked -p gearup-mcp-cli -- sync --server https://gearup.kr
+
+# List every role, company, supplier, supporter lane and delegated workspace, then switch
+cargo run --locked -p gearup-mcp-cli -- whoami
+cargo run --locked -p gearup-mcp-cli -- switch --role supplier --supplier <code>
 
 # Start local MCP server over stdio
-cargo run --locked -p gearup-mcp-cli -- mcp --stdio
+cargo run --locked -p gearup-mcp-cli -- mcp
 
 # Start authenticated loopback Streamable HTTP MCP server
-cargo run --locked -p gearup-mcp-cli -- mcp --http 127.0.0.1:0
+cargo run --locked -p gearup-mcp-cli -- mcp --transport http --bind 127.0.0.1:0
 ```
+
+## Roles and Scopes
+
+- `--role` is optional for `sync` and `mcp`. Without it, `sync` asks `GET /api/mcp/whoami`. If the account has several roles and no default, it fails with `ROLE_SELECTION_REQUIRED` and lists them. Several companies or lanes with none active give `SCOPE_SELECTION_REQUIRED`.
+- `mcp --role <role>` pins the server: every other role fails with `CROSS_ROLE_FORBIDDEN`. Without `--role`, the server follows the current session, and agents can use `gearup.whoami` and `gearup.switch_context`.
+- If there is no session yet, an MCP server without `--role` signs in on first use from `GEARUP_SERVER`, `GEARUP_TOKEN` and `GEARUP_TOKEN_ORIGIN`.
+- Company owners and delegates, supplier owners and staff, and supporter lanes are checked locally before a call. The gateway remains the authority.
 
 ## Security & License Guarantees
 

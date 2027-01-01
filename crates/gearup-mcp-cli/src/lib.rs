@@ -6,6 +6,7 @@ pub mod mcp_server;
 pub mod registry_sync;
 pub mod remote_bridge;
 pub mod session;
+pub mod whoami;
 
 use serde_json::{Value, json};
 use std::{fs::File, io::Read, path::Path};
@@ -23,6 +24,11 @@ pub struct GatewayError {
 pub enum Error {
     Local(String),
     Gateway(Box<GatewayError>),
+    /// The account must pick one of these roles or scopes.
+    Choice {
+        reason: &'static str,
+        roles: Vec<whoami::RoleEntry>,
+    },
 }
 
 impl From<&str> for Error {
@@ -50,22 +56,43 @@ pub fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn failure(error: impl Into<Error>) -> Value {
+    let mut choices = None;
     let reason = match error.into() {
         Error::Gateway(e) => {
             return json!({"ok":false,"error":e.message,"message":e.message,"code":e.code,"data":e.data});
         }
+        Error::Choice { reason, roles } => {
+            choices = Some(roles);
+            reason.to_owned()
+        }
         Error::Local(reason) => reason,
     };
     let detail = match reason.as_str() {
-        "OWNER_REQUIRED" => "Sync as the supplier owner with --supplier-access owner",
+        "OWNER_REQUIRED" => {
+            "This needs the company's owner. Switch to a company you own, or sync a supplier with --supplier-access owner"
+        }
         "SUPPORTER_LANE_REQUIRED" => "Sync with --lane and --lane-id for this action",
         "DELEGATED_WORKSPACE_REQUIRED" => "Sync with --delegated-workspace <id>",
         "TOKEN_ORIGIN_REQUIRED" | "TOKEN_ORIGIN_MISMATCH" => {
             "Re-authenticate and set GEARUP_TOKEN_ORIGIN to the gateway origin"
         }
+        "NO_AUTHORIZED_ROLE" => "This account has no GearUp role that MCP can use",
+        "ROLE_SELECTION_REQUIRED" => "Choose one of the listed roles with --role",
+        "ROLE_NOT_AUTHORIZED" => "This account does not hold that role. Choose a listed role",
+        "SCOPE_SELECTION_REQUIRED" => {
+            "Choose a listed scope with --role and --company, --supplier, or --lane and --lane-id"
+        }
+        "SCOPE_NOT_AUTHORIZED" => "This account cannot use that scope. Choose a listed one",
+        "SWITCH_TARGET_REQUIRED" => {
+            "Name a role, company, supplier, lane or delegated workspace to switch to"
+        }
         _ => return json!({"ok":false,"error":reason}),
     };
-    json!({"ok":false,"error":reason,"detail":detail})
+    let mut value = json!({"ok":false,"error":reason,"detail":detail});
+    if let Some(roles) = choices {
+        value["roles"] = json!(roles);
+    }
+    value
 }
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

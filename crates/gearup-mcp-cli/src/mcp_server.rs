@@ -1,4 +1,9 @@
-use crate::{Result, failure, local_engines::TOOLS, registry_sync::execute, session::Role};
+use crate::{
+    Result, failure,
+    local_engines::TOOLS,
+    registry_sync::{Caller, execute},
+    session::{LANES, Role},
+};
 use axum::{
     extract::{Request, State},
     http::{StatusCode, header::AUTHORIZATION},
@@ -24,13 +29,16 @@ use sha2::{Digest, Sha256};
 use std::{env, net::SocketAddr};
 use subtle::ConstantTimeEq;
 
+/// Pinned to a role, or following the role of the current session.
 #[derive(Clone)]
-struct GearUp(Role);
+struct GearUp(Option<Role>);
 
 fn tool(name: &'static str, description: &'static str, fields: &str, required: &[&str]) -> Tool {
     let mut properties = json!({});
     for f in fields.split_whitespace() {
         properties[f] = match f {
+            "role" => json!({"type":"string","enum":["demand","supplier","supporter","admin"]}),
+            "lane" => json!({"type":"string","enum":LANES}),
             "input" if name == "gearup.run_action" => json!({"type":"object"}),
             "input" => json!({"type":"string","description":"File beneath GEARUP_FILE_ROOT"}),
             "bytesBase64" | "bytes_base64" => json!({"type":"string","contentEncoding":"base64"}),
@@ -57,6 +65,18 @@ fn tools() -> Vec<Tool> {
             "gearup.status",
             "Show active role, scope, registry hash and local engines",
             "",
+            &[],
+        ),
+        tool(
+            "gearup.whoami",
+            "List the account's roles, companies, access, supporter lanes and delegated workspaces",
+            "",
+            &[],
+        ),
+        tool(
+            "gearup.switch_context",
+            "Switch role, company, supplier, supporter lane or delegated workspace and refresh the manifest",
+            "role company supplier lane laneId delegatedWorkspace",
             &[],
         ),
         tool(
@@ -148,7 +168,7 @@ impl ServerHandler for GearUp {
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let args = Value::Object(req.arguments.unwrap_or_default());
-        let result = execute(&req.name, args, Some(self.0))
+        let result = execute(&req.name, args, Caller::Mcp { pinned: self.0 })
             .await
             .unwrap_or_else(failure);
         Ok(if result["ok"] == false {
@@ -189,7 +209,7 @@ fn http_secret() -> Result<(String, bool)> {
     }
 }
 
-pub async fn serve(role: Role, http: bool, bind: SocketAddr) -> Result<()> {
+pub async fn serve(role: Option<Role>, http: bool, bind: SocketAddr) -> Result<()> {
     if !http {
         GearUp(role)
             .serve(stdio())
