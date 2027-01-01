@@ -99,6 +99,19 @@ fn simplify_contour(path: Vec<usize>, stride: usize) -> Option<Vec<usize>> {
     Some(sampled)
 }
 
+fn raster_format(bytes: &[u8]) -> Result<ImageFormat> {
+    match image::guess_format(bytes)? {
+        format @ (ImageFormat::Png | ImageFormat::Jpeg) => Ok(format),
+        _ => Err(Invalid("PNG or JPEG required")),
+    }
+}
+
+/// The width and height in pixels, from the header of a PNG or JPEG.
+pub fn raster_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let format = raster_format(bytes)?;
+    Ok(ImageReader::with_format(Cursor::new(bytes), format).into_dimensions()?)
+}
+
 pub fn vectorize_raster(bytes: &[u8], width_mm: f64, depth_mm: f64) -> Result<String> {
     if bytes.len() > 32 * 1024 * 1024 {
         return Err(Limit);
@@ -106,10 +119,7 @@ pub fn vectorize_raster(bytes: &[u8], width_mm: f64, depth_mm: f64) -> Result<St
     if !mm(width_mm) || !mm(depth_mm) || width_mm == 0. || depth_mm == 0. {
         return Err(Invalid("dimensions"));
     }
-    let format = image::guess_format(bytes)?;
-    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
-        return Err(Invalid("PNG or JPEG required"));
-    }
+    let format = raster_format(bytes)?;
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);

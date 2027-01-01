@@ -405,7 +405,7 @@ async fn exchange(
         expires_at_epoch_secs: credentials::now().saturating_add(reply.expires_in),
     };
     let held = credentials::lock().await?;
-    session::replace_login(|| login.save(&held))
+    session::replace_login(|| login.save(&held)).await
 }
 
 /// Signs in, then syncs the account's role and scope. If only the sync fails, the login stays and
@@ -432,7 +432,7 @@ pub(crate) async fn login(server: &str, options: LoginOptions) -> Result<Value> 
 /// Removes the stored login and the session. Succeeds if there is nothing to remove.
 pub(crate) async fn logout() -> Result<Value> {
     let login = credentials::remove().await;
-    session::remove()?;
+    session::remove().await?;
     login?;
     Ok(json!({"ok":true,"loggedOut":true}))
 }

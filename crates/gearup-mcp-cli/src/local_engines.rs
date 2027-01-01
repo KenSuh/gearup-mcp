@@ -1,5 +1,7 @@
-use crate::{Result, field, read_file};
+use crate::{Error, Result, field, read_file};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use gearup_floorplan::{FloorPlanError, raster_size, vectorize_raster};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -159,6 +161,33 @@ pub fn scoped_output_dir(path: &str, mcp: bool) -> Result<PathBuf> {
         .ok_or("INVALID_FILE_ROOT")?;
     let missing = path.strip_prefix(existing).map_err(|_| "INVALID_PATH")?;
     Ok(scoped_path(existing, mcp)?.join(missing))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloorplanInput {
+    source_path: String,
+    width_mm: Option<f64>,
+    depth_mm: Option<f64>,
+}
+
+/// Traces the walls of a floor plan image. An image does not tell how large the room is, so without
+/// that size the drawing is in pixels, and `unit` says which one it is.
+pub fn vectorize_floorplan(input: &Value, mcp: bool) -> Result<Value> {
+    let input = FloorplanInput::deserialize(input).map_err(|_| "INVALID_ACTION_INPUT")?;
+    let path = scoped_path(&input.source_path, mcp)?;
+    let bytes = read_file(&path, gearup_floorplan::service::MAX_REQUEST_BYTES * 3 / 4)?;
+    let refused = |error: FloorPlanError| Error::Local(error.to_string());
+    let (width, depth, unit) = match (input.width_mm, input.depth_mm) {
+        (Some(width), Some(depth)) => (width, depth, "mm"),
+        (None, None) => {
+            let (width, height) = raster_size(&bytes).map_err(refused)?;
+            (width.into(), height.into(), "px")
+        }
+        _ => return Err("FLOORPLAN_SIZE_INCOMPLETE".into()),
+    };
+    let svg = vectorize_raster(&bytes, width, depth).map_err(refused)?;
+    Ok(json!({"ok":true,"result":{"svg":svg,"unit":unit}}))
 }
 
 pub fn validate_landing(input: &Value, mcp: bool) -> Result<Value> {

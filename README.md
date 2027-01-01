@@ -83,6 +83,13 @@ cargo run --locked -p gearup-mcp-cli -- logout
 - The file appears under its final name only after its SHA-256 matches. Otherwise the download is deleted and the command fails with `REMOTE_SHA256_MISMATCH`. The CLI does not check the Authenticode signature; Windows shows the publisher when you start the installer.
 - MCP downloads stay beneath `GEARUP_FILE_ROOT` (default folder `gearup-remote`). No command starts the installer. Only `remote launch --open` opens the launch page in a browser, and MCP tools cannot do that.
 
+## Local Actions, Paths and Exit Codes
+
+- The session file is `GEARUP_SESSION_FILE`, or else `.gearup/session.json` in `HOME`. On Windows `USERPROFILE` is used if there is no `HOME`. An empty variable counts as not set.
+- `demand.application.vectorize` runs on this computer. Give `sourcePath`, and `widthMm` and `depthMm` if you know the size of the room. Without them the SVG is in pixels. `unit` in the result is `mm` or `px`. MCP callers can only name files beneath `GEARUP_FILE_ROOT`.
+- `editor open --base-revision` and `baseRevision` of `editor.open` are optional and go to the gateway as they are. The gateway decides which editors accept one.
+- `gearup-media`, `gearup-ooxml`, `gearup-floorplan` and `gearup-landing-validator` print one JSON object and exit with `1` if its `ok` is `false`. A landing page with findings counts as that. If nobody reads the output any more, they exit with `0`.
+
 ## Security & License Guarantees
 
 - `#![forbid(unsafe_code)]` across all five crates.

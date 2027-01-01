@@ -52,7 +52,7 @@ fn tool(name: &'static str, description: &'static str, fields: &str, required: &
             "changes" | "placements" | "plan" | "cutRatios" | "rowEnergies" => {
                 json!({"type":"array"})
             }
-            "geometry" | "style" | "options" | "request" | "wallHeight" | "selection" => {
+            "crop" | "geometry" | "style" | "options" | "request" | "wallHeight" | "selection" => {
                 json!({"type":"object"})
             }
             _ => json!({"type":"string"}),
@@ -132,8 +132,8 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "editor.open",
-            "Open a role-bound editor",
-            "editorKind resourceId",
+            "Open a role-bound editor, optionally at baseRevision",
+            "editorKind resourceId baseRevision",
             &["editorKind", "resourceId"],
         ),
         tool(
@@ -269,4 +269,31 @@ pub async fn serve(role: Option<Role>, http: bool, bind: SocketAddr) -> Result<(
     axum::serve(listener, router)
         .await
         .map_err(|_| "MCP_HTTP_FAILED".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(name: &str) -> Value {
+        let tool = tools().into_iter().find(|t| t.name == name).unwrap();
+        json!(tool.input_schema)
+    }
+
+    #[test]
+    fn a_photo_crop_is_an_object() {
+        let schema = schema("media.optimize_photo");
+        assert_eq!(schema["properties"]["crop"]["type"], "object");
+    }
+
+    #[test]
+    fn opening_an_editor_may_name_a_base_revision() {
+        let schema = schema("editor.open");
+        assert_eq!(
+            schema["properties"]["baseRevision"]["type"],
+            json!(["string", "integer"])
+        );
+        assert_eq!(schema["required"], json!(["editorKind", "resourceId"]));
+        assert_eq!(schema["additionalProperties"], false);
+    }
 }

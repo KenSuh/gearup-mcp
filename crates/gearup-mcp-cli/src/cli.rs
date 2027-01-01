@@ -160,10 +160,12 @@ fn command() -> Command {
             .arg(option("kind").required(true))
             .arg(option("resource-id"))
             .arg(input());
+        if op != "inspect" {
+            cmd = cmd.arg(option("base-revision").help("Revision that this starts from"));
+        }
         if op == "patch" {
             cmd = cmd.args([
-                option("base-revision").conflicts_with("etag"),
-                option("etag"),
+                option("etag").conflicts_with("base-revision"),
                 option("changes"),
             ]);
         }
@@ -351,6 +353,7 @@ async fn repl(compact: bool) -> Result<()> {
     loop {
         if stdin.is_terminal() {
             eprint!("gearup> ");
+            let _ = io::stderr().flush();
         }
         let Some(line) = lines.next() else { break };
         let line = line.map_err(|_| "STDIN_ERROR")?;

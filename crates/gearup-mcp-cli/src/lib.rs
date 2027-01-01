@@ -12,7 +12,12 @@ pub mod session;
 pub mod whoami;
 
 use serde_json::{Value, json};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fmt::{self, Display, Formatter},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -38,6 +43,30 @@ pub enum Error {
         code: Option<&'static str>,
     },
 }
+
+impl Display for GatewayError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(reason) => f.write_str(reason),
+            Self::Gateway(error) => error.fmt(f),
+            Self::Choice { reason, .. } | Self::OAuth { reason, code: None } => f.write_str(reason),
+            Self::OAuth {
+                reason,
+                code: Some(code),
+            } => write!(f, "{reason} ({code})"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 impl From<&str> for Error {
     fn from(reason: &str) -> Self {
@@ -149,4 +178,45 @@ pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| Error::Local(format!("INVALID_FIELD_{key}")))
+}
+
+#[test]
+fn errors_display_their_code_and_keep_their_json() {
+    let gateway = || GatewayError {
+        code: -32001,
+        message: "EDITOR_REVISION_CONFLICT".into(),
+        data: None,
+    };
+    let oauth = |code| Error::OAuth {
+        reason: "LOGIN_DENIED",
+        code,
+    };
+    for (error, shown, code) in [
+        ("SYNC_REQUIRED".into(), "SYNC_REQUIRED", "SYNC_REQUIRED"),
+        (
+            Error::Gateway(Box::new(gateway())),
+            "EDITOR_REVISION_CONFLICT",
+            "EDITOR_REVISION_CONFLICT",
+        ),
+        (
+            Error::Choice {
+                reason: "ROLE_SELECTION_REQUIRED",
+                roles: vec![],
+            },
+            "ROLE_SELECTION_REQUIRED",
+            "ROLE_SELECTION_REQUIRED",
+        ),
+        (oauth(None), "LOGIN_DENIED", "LOGIN_DENIED"),
+        (
+            oauth(Some("access_denied")),
+            "LOGIN_DENIED (access_denied)",
+            "LOGIN_DENIED",
+        ),
+    ] {
+        let error: Box<Error> = Box::new(error);
+        let shared: &dyn std::error::Error = &error;
+        assert_eq!(shared.to_string(), shown);
+        assert_eq!(failure(*error)["error"], code);
+    }
+    assert_eq!(gateway().to_string(), "EDITOR_REVISION_CONFLICT");
 }

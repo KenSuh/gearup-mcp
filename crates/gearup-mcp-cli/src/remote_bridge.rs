@@ -7,7 +7,7 @@ use crate::{
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde_json::{Value, json};
-use std::{env, io, net::IpAddr, time::Duration};
+use std::{env, io, net::IpAddr, sync::OnceLock, time::Duration};
 
 pub const MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_TOOL_RESPONSE_BYTES: usize = 68 * 1024 * 1024;
@@ -70,12 +70,21 @@ pub(crate) fn origin_of(value: &str) -> Result<String> {
     Ok(url(value)?.origin().ascii_serialization())
 }
 
-pub(crate) fn client() -> Result<Client> {
-    Client::builder()
+/// The client of this process for everything but installer downloads, which have their own. It holds
+/// no token or cookie. Each request brings those itself.
+pub(crate) fn client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
+        // Node closes an idle connection after 5 seconds. A POST sent at that moment would fail.
+        .pool_idle_timeout(Duration::from_secs(4))
         .build()
-        .map_err(|_| "CLIENT_INIT_FAILED".into())
+        .map_err(|_| "CLIENT_INIT_FAILED")?;
+    Ok(CLIENT.get_or_init(|| client))
 }
 
 fn configured_origin() -> Result<Option<String>> {
@@ -584,6 +593,32 @@ mod tests {
             assert_eq!(result.is_ok(), expected, "{result:?}");
             assert!(got.len() as u64 <= limit);
         }
+    }
+
+    /// A client of its own for each request would need a second connection, which nobody accepts.
+    #[tokio::test]
+    async fn requests_share_one_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/file", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            drop(listener);
+            for _ in 0..2 {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(download(&address).await.unwrap(), b"ok");
+        }
+        served.join().unwrap();
     }
 
     /// A server on the internet must not use this computer to reach into its own network.

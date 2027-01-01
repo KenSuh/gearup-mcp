@@ -203,7 +203,7 @@ pub async fn sync(
             manifest: Manifest::parse(&bytes, role, true)?,
             available_context: None,
         };
-        session.save(None)?;
+        session.save(None).await?;
         return Ok(session::status(Some(&session), None));
     }
     let Some(role) = role else {
@@ -262,7 +262,7 @@ async fn connect(
         manifest,
         available_context: Some(who.choices()),
     };
-    session.save(Some(expected))?;
+    session.save(Some(expected)).await?;
     Ok(session)
 }
 
@@ -323,7 +323,7 @@ impl Refresh {
                 )
                 .await?;
         }
-        session.save(Some(expected))?;
+        session.save(Some(expected)).await?;
         let mut status = session::status(Some(&session), None);
         if let Some(warning) = warning {
             status["whoamiWarning"] = json!(warning);
@@ -612,10 +612,15 @@ impl Session {
             params["userApproved"] = json!(true);
         }
         if action["binding"] == "local" {
-            if action["localEngineCapability"] == "gearup-landing-validator" {
-                return local_engines::validate_landing(input, mcp);
-            }
-            return Err("UNKNOWN_LOCAL_ENGINE".into());
+            let engine = match action["localEngineCapability"].as_str() {
+                Some("gearup-landing-validator") => local_engines::validate_landing,
+                Some("gearup-floorplan") => local_engines::vectorize_floorplan,
+                _ => return Err("UNKNOWN_LOCAL_ENGINE".into()),
+            };
+            let input = input.clone();
+            return tokio::task::spawn_blocking(move || engine(&input, mcp))
+                .await
+                .map_err(|_| "ENGINE_FAILED")?;
         }
         let mut gateway = snapshot.gateway(&self.server)?;
         let result = remote_bridge::call(&mut gateway, self, "gearup.run_action", params).await?;

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -102,6 +103,179 @@ fn supplier_local_action_and_owner_filter() {
         ),
         json!({"valid":true,"errors":[]})
     );
+}
+
+/// An 8 x 6 pixel PNG with an L-shaped wall.
+const L_SHAPE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAAAAADbboAnAAAAFklEQVR4nGP4DwUM/xkYMBkggMyAAgCcwx/hrEAcqgAAAABJRU5ErkJggg==";
+
+#[test]
+fn demand_floorplan_action_runs_the_local_engine() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    let image = STANDARD.decode(L_SHAPE).unwrap();
+    fs::write(root.join("plan.png"), &image).unwrap();
+    fs::write(dir.join("outside.png"), &image).unwrap();
+    let local = |id: &str, engine: &str| {
+        let mut local = action(id, "low");
+        local["localEngineCapability"] = json!(engine);
+        local["binding"] = json!("local");
+        local["apiRoute"] = json!("LOCAL_RUST_ENGINE");
+        local
+    };
+    let id = "demand.application.vectorize";
+    sync(
+        dir,
+        manifest(vec![
+            local(id, "gearup-floorplan"),
+            local("demand.application.unknown", "gearup-unknown"),
+        ]),
+        0,
+    );
+    let cli = |id: &str, input: Value, code: i32| {
+        run(
+            dir,
+            &["actions", "run", id, "--input-json", &input.to_string()],
+            code,
+        )
+    };
+    for (input, unit, view_box) in [
+        (json!({}), "px", "0 0 8 6"),
+        (
+            json!({"widthMm":8000,"depthMm":6000}),
+            "mm",
+            "0 0 8000 6000",
+        ),
+    ] {
+        let mut input = input;
+        input["sourcePath"] = json!("root/plan.png");
+        let reply = cli(id, input, 0);
+        assert_eq!(reply["result"]["unit"], unit, "{reply}");
+        let svg = reply["result"]["svg"].as_str().unwrap();
+        assert!(svg.contains(&format!("viewBox=\"{view_box}\"")), "{svg}");
+        assert!(svg.contains("data-kind=\"boundary\""), "{svg}");
+    }
+    for (input, expected) in [
+        (
+            json!({"sourcePath":"root/plan.png","widthMm":8000}),
+            "FLOORPLAN_SIZE_INCOMPLETE",
+        ),
+        (
+            json!({"sourcePath":"root/plan.png","width_mm":8000}),
+            "INVALID_ACTION_INPUT",
+        ),
+        (json!({}), "INVALID_ACTION_INPUT"),
+        (json!({"sourcePath":"missing.png"}), "INPUT_OPEN_FAILED"),
+    ] {
+        assert_eq!(cli(id, input, 1)["error"], expected);
+    }
+    assert_eq!(
+        cli("demand.application.unknown", json!({}), 1)["error"],
+        "UNKNOWN_LOCAL_ENGINE"
+    );
+
+    // MCP callers only reach files beneath GEARUP_FILE_ROOT.
+    let call = |path: &str| json!({"name":"gearup.run_action","arguments":{"actionId":id,"input":{"sourcePath":path}}});
+    let replies = stdio_calls(
+        gearup(dir).env("GEARUP_FILE_ROOT", &root),
+        vec![call("plan.png"), call("../outside.png")],
+    );
+    assert_eq!(replies[0]["structuredContent"]["result"]["unit"], "px");
+    assert_eq!(replies[1]["isError"], true);
+    assert_eq!(
+        replies[1]["structuredContent"]["error"],
+        "PATH_OUTSIDE_ROOT"
+    );
+    let replies = stdio_calls(
+        gearup(dir).env_remove("GEARUP_FILE_ROOT"),
+        vec![call("plan.png")],
+    );
+    assert_eq!(
+        replies[0]["structuredContent"]["error"],
+        "FILE_ROOT_REQUIRED"
+    );
+}
+
+#[test]
+fn an_editor_opens_at_a_base_revision() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut open = action("demand.editor.freecut.open", "low");
+    open["editorKind"] = json!("freecut");
+    open["interactiveOp"] = json!("open");
+    let opened = || rpc(json!({"sessionUrl":"https://gearup.kr/editor"}));
+    let (server, worker) = mock(vec![
+        signed(manifest(vec![open])),
+        opened(),
+        opened(),
+        opened(),
+        opened(),
+    ]);
+    run(dir, &["sync", "--server", &server, "--role", "demand"], 0);
+    let editor = ["editor", "open", "--kind", "freecut", "--resource-id", "42"];
+    for revision in [
+        &[][..],
+        &["--base-revision", "7"],
+        &["--base-revision", "r7"],
+    ] {
+        run(dir, &[&editor, revision].concat(), 0);
+    }
+    let inspect = [
+        "editor",
+        "inspect",
+        "--kind",
+        "freecut",
+        "--base-revision",
+        "7",
+    ];
+    assert_eq!(run(dir, &inspect, 2)["error"], "INVALID_ARGUMENTS");
+    let args = json!({"editorKind":"freecut","resourceId":"42","baseRevision":7});
+    let replies = stdio_calls(
+        &mut gearup(dir),
+        vec![json!({"name":"editor.open","arguments":args})],
+    );
+    assert_ne!(replies[0]["isError"], true, "{replies:?}");
+    let sent: Vec<Value> = worker.join().unwrap()[1..]
+        .iter()
+        .map(|(_, body)| serde_json::from_slice::<Value>(body).unwrap()["params"].clone())
+        .collect();
+    assert!(sent.iter().all(|call| call["name"] == "editor.open"));
+    assert_eq!(
+        sent[0]["arguments"],
+        json!({"editorKind":"freecut","resourceId":"42"})
+    );
+    assert_eq!(sent[1]["arguments"], args);
+    assert_eq!(sent[2]["arguments"]["baseRevision"], "r7");
+    assert_eq!(sent[3]["arguments"], args);
+}
+
+/// The results of these `tools/call` requests to a stdio MCP server for the demand role.
+fn stdio_calls(command: &mut Command, calls: Vec<Value>) -> Vec<Value> {
+    let mut child = command
+        .args(["mcp", "--role", "demand"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tx = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut answer = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    writeln!(tx, "{}", initialize()).unwrap();
+    answer();
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    writeln!(tx, "{ready}").unwrap();
+    let results = calls
+        .into_iter()
+        .map(|params| {
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params});
+            writeln!(tx, "{call}").unwrap();
+            answer()["result"].take()
+        })
+        .collect();
+    drop(tx);
+    assert!(child.wait().unwrap().success());
+    results
 }
 
 #[test]

@@ -112,6 +112,17 @@ pub(crate) struct Lock {
 }
 
 /// Waits without blocking the thread: the holder can be another request of this same process.
+pub(crate) async fn acquire(file: &File, failed: &'static str, busy: &'static str) -> Result<()> {
+    for _ in 0..LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
+            Err(TryLockError::Error(_)) => return Err(failed.into()),
+        }
+    }
+    Err(busy.into())
+}
+
 pub(crate) async fn lock() -> Result<Lock> {
     let mut path = path()?.into_os_string();
     path.push(".lock");
@@ -120,14 +131,8 @@ pub(crate) async fn lock() -> Result<Lock> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path).map_err(|_| "CREDENTIALS_LOCK_FAILED")?;
-    for _ in 0..LOCK_ATTEMPTS {
-        match file.try_lock() {
-            Ok(()) => return Ok(Lock { _file: file }),
-            Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
-            Err(TryLockError::Error(_)) => return Err("CREDENTIALS_LOCK_FAILED".into()),
-        }
-    }
-    Err("CREDENTIALS_BUSY".into())
+    acquire(&file, "CREDENTIALS_LOCK_FAILED", "CREDENTIALS_BUSY").await?;
+    Ok(Lock { _file: file })
 }
 
 impl Credentials {

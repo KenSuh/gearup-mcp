@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    credentials::{Credentials, Stored, missing},
+    credentials::{self, Credentials, Stored, missing},
     read_file,
     registry_sync::Manifest,
     remote_bridge::Gateway,
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -229,10 +230,21 @@ pub struct Session {
 }
 
 pub(crate) fn path() -> Result<PathBuf> {
-    env::var_os("GEARUP_SESSION_FILE")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".gearup/session.json")))
-        .ok_or("SESSION_PATH_REQUIRED".into())
+    locate(|key| env::var_os(key), cfg!(windows)).ok_or("SESSION_PATH_REQUIRED".into())
+}
+
+/// GEARUP_SESSION_FILE, or `.gearup/session.json` in the home folder. An empty variable counts as
+/// not set. Windows usually has no HOME, only USERPROFILE.
+fn locate(var: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let var = |key| var(key).filter(|value| !value.is_empty());
+    if let Some(file) = var("GEARUP_SESSION_FILE") {
+        return Some(file.into());
+    }
+    let home = match var("HOME") {
+        None if windows => var("USERPROFILE"),
+        home => home,
+    };
+    Some(PathBuf::from(home?).join(".gearup/session.json"))
 }
 
 /// Creates the folder for the session file.
@@ -248,8 +260,9 @@ fn folder(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Locks a stable sibling inode. The data file itself is replaced by rename.
-fn lock(path: &Path) -> Result<File> {
+/// Locks a stable sibling inode. The data file itself is replaced by rename. Nothing may be awaited
+/// while this is held, so what the holder reads and then writes stays one step.
+async fn lock(path: &Path) -> Result<File> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock = OpenOptions::new()
@@ -259,17 +272,17 @@ fn lock(path: &Path) -> Result<File> {
         .write(true)
         .open(lock_path)
         .map_err(|_| "SESSION_LOCK_FAILED")?;
-    lock.lock().map_err(|_| "SESSION_LOCK_FAILED")?;
+    credentials::acquire(&lock, "SESSION_LOCK_FAILED", "SESSION_BUSY").await?;
     Ok(lock)
 }
 
 /// Deletes the session file. Succeeds if there is none.
-pub(crate) fn remove() -> Result<()> {
+pub(crate) async fn remove() -> Result<()> {
     let path = path()?;
     if missing(&path) {
         return Ok(());
     }
-    let _held = lock(&path)?;
+    let _held = lock(&path).await?;
     delete(&path)
 }
 
@@ -309,9 +322,9 @@ pub(crate) struct SignIn {
 /// and manifest belong to the previous account, so they go first and never meet the new login. The
 /// lock puts every other save before or after both steps. Other session files that share the login
 /// are not known here. `Snapshot::session` turns them down.
-pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<SignIn> {
+pub(crate) async fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<SignIn> {
     let path = prepare()?;
-    let _held = lock(&path)?;
+    let _held = lock(&path).await?;
     let previous = Snapshot::read()?;
     match previous.saved_origin() {
         Some(token_origin) => replace(&path, &Pin { token_origin })?,
@@ -508,9 +521,9 @@ impl Session {
         }
     }
 
-    pub(crate) fn save(&mut self, expected: Option<&Snapshot>) -> Result<()> {
+    pub(crate) async fn save(&mut self, expected: Option<&Snapshot>) -> Result<()> {
         let path = prepare()?;
-        let _held = lock(&path)?;
+        let _held = lock(&path).await?;
         let current = Snapshot::read()?;
         if let Some(expected) = expected {
             if &current != expected {
@@ -559,6 +572,67 @@ pub fn status(session: Option<&Session>, role: Option<Role>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_session_path_skips_empty_variables_and_knows_windows() {
+        let home = |folder: &str| Some(PathBuf::from(folder).join(".gearup/session.json"));
+        for (vars, windows, expected) in [
+            (
+                vec![("GEARUP_SESSION_FILE", "s.json"), ("HOME", "h")],
+                false,
+                Some("s.json".into()),
+            ),
+            (
+                vec![("GEARUP_SESSION_FILE", ""), ("HOME", "h")],
+                false,
+                home("h"),
+            ),
+            (vec![("HOME", "h"), ("USERPROFILE", "u")], true, home("h")),
+            (vec![("USERPROFILE", "u")], true, home("u")),
+            (
+                vec![
+                    ("GEARUP_SESSION_FILE", ""),
+                    ("HOME", ""),
+                    ("USERPROFILE", "u"),
+                ],
+                true,
+                home("u"),
+            ),
+            (vec![("USERPROFILE", "u")], false, None),
+            (vec![("HOME", ""), ("USERPROFILE", "")], true, None),
+            (vec![], true, None),
+        ] {
+            let var = |key: &str| {
+                let found = vars.iter().find(|(name, _)| *name == key);
+                found.map(|(_, value)| OsString::from(value))
+            };
+            assert_eq!(locate(var, windows), expected, "{vars:?} {windows}");
+        }
+    }
+
+    /// A lock that blocks the only thread would end the wait before the other branch ever ran.
+    #[tokio::test]
+    async fn waiting_for_the_session_lock_leaves_the_runtime_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let held = lock(&path).await.unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let waiting = lock(&path);
+        tokio::pin!(waiting);
+        let mut ticks = 0;
+        loop {
+            tokio::select! {
+                lock = &mut waiting => break drop(lock.unwrap()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => ticks += 1,
+            }
+        }
+        holder.join().unwrap();
+        assert!(ticks > 0);
+    }
 
     /// Part of V421CLI-C1. Another account signs in between the reads of the two files.
     #[test]
