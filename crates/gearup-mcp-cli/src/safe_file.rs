@@ -9,7 +9,9 @@ use std::{
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, ErrorKind},
+    ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -206,6 +208,7 @@ fn refused(place: &Path) -> Fault {
     look(place).err().unwrap_or(Fault::Failed)
 }
 
+#[derive(Debug)]
 struct Step {
     _handle: File,
     identity: Option<Identity>,
@@ -217,8 +220,31 @@ struct Step {
 pub(crate) struct Folder {
     path: PathBuf,
     /// From the root down to this folder, one for each part of `path`.
-    steps: Vec<Step>,
+    steps: Vec<Arc<Step>>,
     anchor: Anchor,
+}
+
+/// A new file that is deleted when dropped, unless it got its name. It is reached through the
+/// handle of its folder, so it keeps that open. Fields are dropped in this order: the file goes
+/// first, while its path still leads somewhere.
+#[derive(Debug)]
+pub(crate) struct Temporary {
+    file: NamedTempFile,
+    _folder: Arc<Step>,
+}
+
+impl Deref for Temporary {
+    type Target = NamedTempFile;
+
+    fn deref(&self) -> &NamedTempFile {
+        &self.file
+    }
+}
+
+impl DerefMut for Temporary {
+    fn deref_mut(&mut self) -> &mut NamedTempFile {
+        &mut self.file
+    }
 }
 
 impl Folder {
@@ -280,17 +306,20 @@ impl Folder {
         }
         // Without an anchor nothing in this folder may be looked up, created or renamed.
         let reach = (self.anchor)(&handle, place).ok_or(Fault::Unanchored)?;
-        self.steps.push(Step {
+        self.steps.push(Arc::new(Step {
             identity: identify(&meta, place),
             _handle: handle,
             reach,
-        });
+        }));
         Ok(())
     }
 
+    fn last(&self) -> Checked<&Arc<Step>> {
+        self.steps.last().ok_or(Fault::Unanchored)
+    }
+
     fn reach(&self) -> Checked<&Path> {
-        let step = self.steps.last().ok_or(Fault::Unanchored)?;
-        Ok(&step.reach)
+        Ok(&self.last()?.reach)
     }
 
     /// Where `name` is in this folder, for the calls below.
@@ -336,17 +365,24 @@ impl Folder {
         }
     }
 
-    /// A new file in this folder. Dropping it deletes it, for which the folder has to be open still.
-    pub(crate) fn temporary(&self) -> Checked<NamedTempFile> {
-        let file = NamedTempFile::new_in(self.reach()?).map_err(|_| Fault::Failed)?;
+    /// A new file in this folder. Dropping it deletes it, even after this `Folder` is gone.
+    pub(crate) fn temporary(&self) -> Checked<Temporary> {
+        let folder = self.last()?;
+        let file = Temporary {
+            file: NamedTempFile::new_in(&folder.reach).map_err(|_| Fault::Failed)?,
+            _folder: Arc::clone(folder),
+        };
         self.unmoved()?;
         Ok(file)
     }
 
     /// Gives a file from `temporary` its name. The rename replaces a link and does not follow it.
-    pub(crate) fn persist(&self, file: NamedTempFile, name: &OsStr) -> Checked<()> {
+    pub(crate) fn persist(&self, temporary: Temporary, name: &OsStr) -> Checked<()> {
         self.unmoved()?;
-        file.persist(self.place(name)?).map_err(|_| Fault::Failed)?;
+        let place = self.place(name)?;
+        // The folder stays open until the end of this block, so a file that fails is deleted.
+        let Temporary { file, _folder } = temporary;
+        file.persist(place).map_err(|_| Fault::Failed)?;
         Ok(())
     }
 }
@@ -511,7 +547,8 @@ mod tests {
         // Even a folder that lost its way does not fall back to its name.
         let mut folder = Folder::open(&base).unwrap();
         let file = folder.temporary().unwrap();
-        folder.steps.clear();
+        // The handles stay open, so that only the way to the folder is lost and not the folder.
+        let _kept = std::mem::take(&mut folder.steps);
         let name = OsStr::new("file");
         assert_eq!(folder.open_file(name).err(), Some(Fault::Unanchored));
         assert_eq!(folder.accepts(name), Err(Fault::Unanchored));
@@ -519,6 +556,31 @@ mod tests {
         assert_eq!(folder.persist(file, name), Err(Fault::Unanchored));
         assert_eq!(fs::read_to_string(base.join("file")).unwrap(), "mine");
         assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    }
+
+    /// On Linux the path of a temporary file ends with the handle of its folder, so that has to stay
+    /// open for as long as there is a file to delete.
+    #[test]
+    fn a_temporary_file_keeps_its_folder_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let count = || fs::read_dir(&base).unwrap().count();
+        let folder = Folder::open(&base).unwrap();
+        let held = Arc::downgrade(folder.last().unwrap());
+        let file = folder.temporary().unwrap();
+        drop(folder);
+        assert!(held.upgrade().is_some());
+        assert_eq!(count(), 1);
+        drop(file);
+        assert!(held.upgrade().is_none());
+        assert_eq!(count(), 0);
+        // A rename that fails deletes the file, too.
+        let folder = Folder::open(&base).unwrap();
+        fs::create_dir(base.join("taken")).unwrap();
+        let file = folder.temporary().unwrap();
+        let failed = folder.persist(file, OsStr::new("taken"));
+        assert_eq!(failed, Err(Fault::Failed));
+        assert_eq!(count(), 1);
     }
 
     /// The rules for Windows, which hold on any system.

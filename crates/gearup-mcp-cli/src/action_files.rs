@@ -250,9 +250,9 @@ fn slot<'a>(input: &'a mut Value, path: &[&str]) -> Result<&'a mut Value> {
 const METADATA: [&str; 2] = ["byteSize", "sha256"];
 
 /// The metadata to leave out of the file at `path`, as little as `schema` allows. All of it, if the
-/// schema refuses the input either way or cannot be followed.
+/// schema refuses the input in every case or cannot be followed.
 fn unwanted_metadata(schema: &Value, input: &Value, path: &[&str]) -> &'static [&'static str] {
-    const CHOICES: [&[&str]; 3] = [&[], &["sha256"], &["byteSize"]];
+    const CHOICES: [&[&str]; 4] = [&[], &["sha256"], &["byteSize"], &METADATA];
     let verdicts = CHOICES.map(|omitted| {
         let fit = Fit {
             root: schema,
@@ -801,6 +801,20 @@ mod tests {
         assert_eq!(kept(&schema, json!({}), &["file"]), ["byteSize"]);
         let either = |key: &str| json!({"properties":{"file":closed(&BOTH),key:{}},"additionalProperties":false});
         let schema = json!({"oneOf":[either("a"), either("b")]});
+        assert_eq!(kept(&schema, json!({}), &["file"]), BOTH);
+    }
+
+    /// Leaving out both keys is a choice like the others, and comes before any that is in doubt.
+    #[test]
+    fn a_sure_choice_comes_before_a_doubtful_one() {
+        let needs = |key: &str| json!({"properties":{"file":{"required":[key]}}});
+        // With both keys three branches fit, with one of them two, and without them only the first.
+        let schema = json!({"oneOf":[{}, needs("sha256"), needs("byteSize")]});
+        assert_eq!(kept(&schema, json!({}), &["file"]), NONE);
+        let file = json!({"oneOf":[{}, {"required":["sha256"]}, {"required":["byteSize"]}]});
+        assert_eq!(kept_in(file), NONE);
+        // If every choice is in doubt, the file keeps what it has.
+        let schema = json!({"oneOf":[{}, {}, needs("sha256")]});
         assert_eq!(kept(&schema, json!({}), &["file"]), BOTH);
     }
 
