@@ -198,6 +198,18 @@ fn demand_floorplan_action_runs_the_local_engine() {
         assert_eq!(reply["structuredContent"]["error"], "PATH_OUTSIDE_ROOT");
         assert_eq!(reply["structuredContent"], replies[2]["structuredContent"]);
     }
+    // Links are refused even if they stay in the root.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", root.join("near")).unwrap();
+        std::os::unix::fs::symlink("plan.png", root.join("alias.png")).unwrap();
+        for reply in stdio_calls(
+            gearup(dir).env("GEARUP_FILE_ROOT", &root),
+            vec![call("near/plan.png"), call("alias.png")],
+        ) {
+            assert_eq!(reply["structuredContent"]["error"], "PATH_OUTSIDE_ROOT");
+        }
+    }
     let replies = stdio_calls(
         gearup(dir).env_remove("GEARUP_FILE_ROOT"),
         vec![call("plan.png")],

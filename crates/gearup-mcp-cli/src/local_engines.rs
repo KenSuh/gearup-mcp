@@ -129,7 +129,7 @@ pub fn run(tool: &EngineTool, mut args: Value) -> Result<Value> {
     serde_json::from_str(&handler(&args.to_string())).map_err(|_| "INVALID_ENGINE_RESPONSE".into())
 }
 
-/// The path of an input file. MCP callers name it relative to GEARUP_FILE_ROOT and cannot leave it.
+/// The path of an input file. MCP callers name it relative to GEARUP_FILE_ROOT, without any link.
 pub fn scoped_path(path: &str, mcp: bool) -> Result<PathBuf> {
     if !mcp {
         return Ok(path.into());
@@ -168,17 +168,14 @@ fn relative_parts(path: &str) -> Result<PathBuf> {
     Ok(parts)
 }
 
-/// Links are followed as long as they stay in the root. One that leads out gets the same answer
-/// whether or not there is something at its end.
+/// Links are refused before the path is resolved, so the answer does not tell what is at their end.
 fn input_beneath(root: &Path, parts: &Path) -> Result<PathBuf> {
-    match root.join(parts).canonicalize() {
-        Ok(target) if target.starts_with(root) => Ok(target),
-        Ok(_) => Err("PATH_OUTSIDE_ROOT".into()),
-        Err(_) => {
-            output_beneath(root, parts)?;
-            Err("INPUT_OPEN_FAILED".into())
-        }
+    let path = output_beneath(root, parts)?;
+    let target = path.canonicalize().map_err(|_| "INPUT_OPEN_FAILED")?;
+    if !target.starts_with(root) {
+        return Err("PATH_OUTSIDE_ROOT".into());
     }
+    Ok(target)
 }
 
 /// Refuses every link, also one to a missing target, which `Path::exists` would call missing.
@@ -301,7 +298,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn links_do_not_lead_out_of_the_root_or_tell_what_is_there() {
+    fn every_link_is_refused_and_does_not_tell_what_is_there() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
@@ -316,6 +313,7 @@ mod tests {
         symlink("escape", root.join("chain")).unwrap();
         symlink("../escape", root.join("inside/up")).unwrap();
         symlink("inside", root.join("near")).unwrap();
+        symlink("file", root.join("inside/alias")).unwrap();
         for path in [
             "escape",
             "escape/new",
@@ -325,15 +323,17 @@ mod tests {
             "outside/file",
             "outside/missing",
             "outside/file/below",
+            // A link that stays in the root is refused as well, wherever it is in the path.
+            "near",
+            "near/file",
+            "near/missing",
+            "inside/alias",
         ] {
             let parts = Path::new(path);
             assert_eq!(reason(input_beneath(&root, parts)), "PATH_OUTSIDE_ROOT");
             assert_eq!(reason(output_beneath(&root, parts)), "PATH_OUTSIDE_ROOT");
         }
-        // Reading through a link that stays inside is fine. Writing through any link is not.
-        let near = Path::new("near/file");
-        let found = input_beneath(&root, near).unwrap();
-        assert_eq!(found, root.join("inside/file"));
-        assert_eq!(reason(output_beneath(&root, near)), "PATH_OUTSIDE_ROOT");
+        let file = Path::new("inside/file");
+        assert_eq!(input_beneath(&root, file).unwrap(), root.join(file));
     }
 }
