@@ -2,7 +2,7 @@
 use crate::{
     Error, Result, failure,
     local_engines::scoped_output_dir,
-    remote_bridge,
+    remote_bridge::{self, Gateway},
     session::{Role, Session},
 };
 use reqwest::Url;
@@ -203,12 +203,18 @@ impl Operation {
     }
 
     /// Runs the operation on `info`, the gateway's answer to `remote.download_info`.
-    pub(crate) async fn run(self, session: &Session, info: Value, mcp: bool) -> Result<Value> {
+    pub(crate) async fn run(
+        self,
+        gateway: &mut Gateway,
+        session: &Session,
+        info: Value,
+        mcp: bool,
+    ) -> Result<Value> {
         let info = ReleaseInfo::parse(info, session.role)?;
         match self {
             Self::Info => Ok(info.describe(&session.server)),
             Self::Download { out_dir, force } => {
-                download(session, &info, &out_dir, force, mcp).await
+                download(gateway, session, &info, &out_dir, force, mcp).await
             }
             Self::LaunchGuide { out_dir } => {
                 launch_guide(session, &info, out_dir.as_deref(), mcp).await
@@ -218,6 +224,7 @@ impl Operation {
 }
 
 async fn download(
+    gateway: &mut Gateway,
     session: &Session,
     info: &ReleaseInfo,
     out_dir: &str,
@@ -230,13 +237,13 @@ async fn download(
     let already_verified = !force && inspect(&path, &sha256).await? == LocalFile::Verified;
     if !already_verified {
         let release =
-            remote_bridge::release_location(session, installer.download_path, &sha256).await?;
+            remote_bridge::release_location(gateway, installer.download_path, &sha256).await?;
         let dir = create_output_dir(out_dir, mcp)?;
         path = dir.join(installer.file_name);
         // Dropping the temporary file deletes it, so no failure below leaves anything behind.
         let mut file = NamedTempFile::new_in(&dir).map_err(|_| "OUTPUT_CREATE_FAILED")?;
         let mut hash = Sha256::new();
-        remote_bridge::download_release(release, MAX_INSTALLER_BYTES, |chunk| {
+        remote_bridge::download_release(gateway.server(), release, MAX_INSTALLER_BYTES, |chunk| {
             hash.update(chunk);
             file.write_all(chunk)
         })

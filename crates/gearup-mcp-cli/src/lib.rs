@@ -92,9 +92,6 @@ pub fn failure(error: impl Into<Error>) -> Value {
         "LOGIN_REQUIRED" => "The stored login has ended. Run 'gearup login --server <url>' again",
         "LOGIN_DENIED" => "The sign-in was cancelled or refused in the browser",
         "LOGIN_TIMEOUT" => "Nobody signed in in time. Run 'gearup login' again",
-        "LOGIN_STATE_MISMATCH" => {
-            "The browser returned an answer to a different sign-in. Nothing was saved"
-        }
         "LOGIN_ORIGIN_MISMATCH" => {
             "The server names a sign-in address on a different origin. Nothing was sent there"
         }

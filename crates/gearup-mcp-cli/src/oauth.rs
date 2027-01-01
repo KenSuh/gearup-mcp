@@ -188,7 +188,7 @@ pub(crate) async fn renew(stale: Credentials) -> Result<Credentials> {
 
 async fn renew_stored(stale: Credentials) -> Result<Credentials> {
     let held = credentials::lock().await?;
-    let mut login = Credentials::for_origin(&stale.origin)?.ok_or("LOGIN_REQUIRED")?;
+    let mut login = Credentials::load()?.ok_or("LOGIN_REQUIRED")?;
     if login.login_id != stale.login_id {
         // The user signed in again. The request was made for the account before.
         return Err("SESSION_CHANGED".into());
@@ -224,9 +224,9 @@ struct Expected {
 }
 
 impl Expected {
-    fn code(&self, query: &str) -> Result<String> {
-        let query =
-            Url::parse(&format!("http://127.0.0.1/?{query}")).map_err(|_| "LOGIN_CODE_MISSING")?;
+    /// What the answer to this login says, or `None` if the request does not carry its state.
+    fn answer(&self, query: &str) -> Option<Result<String>> {
+        let query = Url::parse(&format!("http://127.0.0.1/?{query}")).ok()?;
         let find = |name: &str| {
             query
                 .query_pairs()
@@ -236,17 +236,19 @@ impl Expected {
         // Without the state, neither a code nor an error says anything about this login.
         let state = find("state").unwrap_or_default();
         if !bool::from(state.as_bytes().ct_eq(self.state.as_bytes())) {
-            return Err("LOGIN_STATE_MISMATCH".into());
+            return None;
         }
         if let Some(code) = find("error") {
-            return Err(Error::OAuth {
+            return Some(Err(Error::OAuth {
                 reason: "LOGIN_DENIED",
                 code: known_code(&code),
-            });
+            }));
         }
-        find("code")
-            .filter(|code| !code.is_empty())
-            .ok_or_else(|| "LOGIN_CODE_MISSING".into())
+        Some(
+            find("code")
+                .filter(|code| !code.is_empty())
+                .ok_or_else(|| "LOGIN_CODE_MISSING".into()),
+        )
     }
 }
 
@@ -266,7 +268,14 @@ fn page(status: StatusCode, korean: &str, english: &str) -> Response {
 }
 
 async fn callback(State(expected): State<Arc<Expected>>, RawQuery(query): RawQuery) -> Response {
-    let code = expected.code(query.as_deref().unwrap_or_default());
+    let Some(code) = expected.answer(query.as_deref().unwrap_or_default()) else {
+        // Anything on this computer can send this, so it must not end the login that is waiting.
+        return page(
+            StatusCode::BAD_REQUEST,
+            "진행 중인 로그인과 맞지 않는 응답입니다. 터미널에 표시된 주소에서 로그인해 주세요.",
+            "This response does not belong to the current sign-in. Use the address in the terminal.",
+        );
+    };
     let refusal = code.as_ref().err().map(|error| match error {
         Error::OAuth { .. } => page(
             StatusCode::BAD_REQUEST,

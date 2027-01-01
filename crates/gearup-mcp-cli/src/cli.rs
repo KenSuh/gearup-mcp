@@ -5,7 +5,7 @@ use crate::{
     oauth::{self, LoginOptions},
     registry_sync::{Caller, execute, switch_context, sync, whoami},
     remote_app, remote_bridge,
-    session::{Role, Scope, Session, SwitchTarget},
+    session::{Role, Scope, Snapshot, SwitchTarget},
 };
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, value_parser};
 use serde_json::{Value, json};
@@ -393,8 +393,11 @@ async fn dispatch(matches: ArgMatches) -> Result<Option<Value>> {
         }
         "repl" => repl(matches.get_flag("json")).await?,
         "watch" => {
+            let snapshot = Snapshot::read()?;
+            let session = snapshot.session(None)?.ok_or("SYNC_REQUIRED")?;
             remote_bridge::live_reload(
-                &Session::load(None)?.ok_or("SYNC_REQUIRED")?,
+                &mut snapshot.gateway(&session.server)?,
+                &session,
                 *args.get_one::<u8>("max-reconnects").unwrap(),
                 |v| output(v, true).map_err(|_| "STDOUT_ERROR".into()),
             )

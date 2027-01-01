@@ -35,6 +35,9 @@ pub(crate) struct Credentials {
     pub(crate) expires_at_epoch_secs: u64,
 }
 
+/// What the credentials file holds, or why it cannot be used.
+pub(crate) type Stored = std::result::Result<Option<Credentials>, &'static str>;
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -42,17 +45,17 @@ pub(crate) fn now() -> u64 {
 }
 
 /// GEARUP_CREDENTIALS_FILE, or `credentials.json` beside the session file.
-fn path() -> Result<PathBuf> {
+fn path() -> std::result::Result<PathBuf, &'static str> {
     let session = session::path();
     let path = match env::var_os("GEARUP_CREDENTIALS_FILE").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => match &session {
             Ok(session) => session.with_file_name("credentials.json"),
-            Err(_) => return Err("CREDENTIALS_PATH_REQUIRED".into()),
+            Err(_) => return Err("CREDENTIALS_PATH_REQUIRED"),
         },
     };
     if session.is_ok_and(|session| session == path) {
-        return Err("CREDENTIALS_PATH_CONFLICT".into());
+        return Err("CREDENTIALS_PATH_CONFLICT");
     }
     Ok(path)
 }
@@ -128,12 +131,14 @@ pub(crate) async fn lock() -> Result<Lock> {
 }
 
 impl Credentials {
-    fn load() -> Result<Option<Self>> {
+    /// Reads the file. Only a `Snapshot` and a renewal do this. A request gets its login from the
+    /// snapshot, so it cannot pick up one that another account stored in the meantime.
+    pub(crate) fn load() -> Stored {
         let path = path()?;
         match path.try_exists() {
             Ok(true) => {}
             Ok(false) => return Ok(None),
-            Err(_) => return Err("CREDENTIALS_UNAVAILABLE".into()),
+            Err(_) => return Err("CREDENTIALS_UNAVAILABLE"),
         }
         let bytes = read_file(&path, FILE_LIMIT).map_err(|_| "CREDENTIALS_UNAVAILABLE")?;
         let login: Self = serde_json::from_slice(&bytes).map_err(|_| "INVALID_CREDENTIALS")?;
@@ -142,14 +147,9 @@ impl Credentials {
             .into_iter()
             .all(|address| origin_of(address).is_ok_and(|origin| origin == login.origin))
         {
-            return Err("INVALID_CREDENTIALS".into());
+            return Err("INVALID_CREDENTIALS");
         }
         Ok(Some(login))
-    }
-
-    /// The stored login for `origin`. A login for any other origin does not exist here.
-    pub(crate) fn for_origin(origin: &str) -> Result<Option<Self>> {
-        Ok(Self::load()?.filter(|login| login.origin == origin))
     }
 
     pub(crate) fn expires_soon(&self) -> bool {
@@ -174,19 +174,6 @@ impl Credentials {
         tmp.persist(path).map_err(|_| "CREDENTIALS_WRITE_FAILED")?;
         Ok(())
     }
-}
-
-/// The server of the stored login. GEARUP_TOKEN replaces the login, so then there is none.
-pub(crate) fn login_server() -> Result<Option<String>> {
-    if env::var_os("GEARUP_TOKEN").is_some() {
-        return Ok(None);
-    }
-    Ok(Credentials::load()?.map(|login| login.server))
-}
-
-/// Which sign-in is stored now, if a usable one is.
-pub(crate) fn login_id() -> Option<String> {
-    Some(Credentials::load().ok()??.login_id)
 }
 
 /// Deletes the stored login, even one that can no longer be read.

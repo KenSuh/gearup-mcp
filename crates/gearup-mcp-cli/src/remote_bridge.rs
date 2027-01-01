@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    credentials::Credentials,
+    credentials::{Credentials, Stored},
     oauth,
     session::{Role, Scope, Session},
     whoami::WhoAmI,
@@ -16,15 +16,38 @@ const WHOAMI_LIMIT: usize = 1024 * 1024;
 const TRANSFER_LIMIT: usize = 96 * 1024 * 1024;
 const MAX_RELEASE_REDIRECTS: usize = 5;
 
+fn ip_literal(url: &Url) -> Option<IpAddr> {
+    url.host_str()?.trim_matches(['[', ']']).parse().ok()
+}
+
+fn is_loopback(url: &Url) -> bool {
+    url.host_str() == Some("localhost") || ip_literal(url).is_some_and(|ip| ip.is_loopback())
+}
+
+/// Whether the host is this computer or an address of a private network. Names are not resolved.
+fn is_internal(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match ip_literal(url).map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Some(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn url(value: &str) -> Result<Url> {
     let u = Url::parse(value).map_err(|_| "INVALID_URL")?;
-    let host = u.host_str().ok_or("INVALID_URL")?;
-    let local = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !(u.scheme() == "https" || (u.scheme() == "http" && local))
+    u.host_str().ok_or("INVALID_URL")?;
+    if !(u.scheme() == "https" || (u.scheme() == "http" && is_loopback(&u)))
         || !u.username().is_empty()
         || u.password().is_some()
         || u.fragment().is_some()
@@ -88,7 +111,7 @@ pub(crate) fn pinned_token(server: &str, saved: Option<&str>) -> Result<Option<(
 }
 
 /// What a request may prove to the gateway. Each token is already checked against its origin.
-pub(crate) enum Auth {
+enum Auth {
     Anonymous,
     /// GEARUP_TOKEN. It comes before a stored login.
     Pinned {
@@ -99,62 +122,69 @@ pub(crate) enum Auth {
     Login(Box<Credentials>),
 }
 
-impl Auth {
-    fn for_server(server: &str, token_origin: Option<&str>) -> Result<Self> {
-        if let Some((token, origin)) = pinned_token(server, token_origin)? {
-            return Ok(Self::Pinned { token, origin });
-        }
-        let login = Credentials::for_origin(&origin_of(server)?)?;
-        Ok(login.map_or(Self::Anonymous, |login| Self::Login(Box::new(login))))
+/// A server, and the one sign-in that every request of an operation uses there. Only
+/// `Snapshot::gateway` makes one. Nothing here reads a login from the disk, so a sign-in of another
+/// account cannot change who the later requests are from.
+pub(crate) struct Gateway {
+    server: String,
+    auth: Auth,
+}
+
+impl Gateway {
+    pub(crate) fn new(server: &str, token_origin: Option<&str>, login: &Stored) -> Result<Self> {
+        let server = server_url(server)?;
+        let auth = match pinned_token(&server, token_origin)? {
+            Some((token, origin)) => Auth::Pinned { token, origin },
+            None => {
+                // A login for any other origin does not exist here.
+                let origin = origin_of(&server)?;
+                match login.clone()?.filter(|login| login.origin == origin) {
+                    Some(login) => Auth::Login(Box::new(login)),
+                    None => Auth::Anonymous,
+                }
+            }
+        };
+        Ok(Self { server, auth })
+    }
+
+    /// The address of the server without a slash at its end.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
     }
 
     /// The origin a session keeps for GEARUP_TOKEN. A stored login has its own and never sets it.
-    pub(crate) fn pin(self) -> Option<String> {
-        match self {
-            Self::Pinned { origin, .. } => Some(origin),
-            Self::Anonymous | Self::Login(_) => None,
+    pub(crate) fn pin(&self) -> Option<String> {
+        match &self.auth {
+            Auth::Pinned { origin, .. } => Some(origin.clone()),
+            Auth::Anonymous | Auth::Login(_) => None,
         }
     }
 
+    /// Whether there is a token for this server, from the environment or from a login.
     pub(crate) fn is_authenticated(&self) -> bool {
-        !matches!(self, Self::Anonymous)
+        !matches!(self.auth, Auth::Anonymous)
     }
-}
 
-/// Whether there is a token for this server, from the environment or from a login.
-pub(crate) fn can_sign_in(server: &str) -> Result<bool> {
-    Ok(env::var_os("GEARUP_TOKEN").is_some()
-        || Credentials::for_origin(&origin_of(server)?)?.is_some())
-}
+    /// Builds a request. The token is added when it is sent.
+    fn request(&self, path: &str, post: bool) -> Result<RequestBuilder> {
+        let endpoint = format!("{}{path}", self.server);
+        Ok(if post {
+            client()?.post(endpoint)
+        } else {
+            client()?.get(endpoint)
+        })
+    }
 
-/// Builds a request and finds the token for its server. The token is added when it is sent.
-fn authorized(
-    server: &str,
-    token_origin: Option<&str>,
-    path: &str,
-    post: bool,
-) -> Result<(RequestBuilder, Auth)> {
-    let auth = Auth::for_server(server, token_origin)?;
-    let endpoint = format!("{}{path}", server_url(server)?);
-    let req = if post {
-        client()?.post(endpoint)
-    } else {
-        client()?.get(endpoint)
-    };
-    Ok((req, auth))
-}
-
-fn gateway(
-    server: &str,
-    token_origin: Option<&str>,
-    role: Role,
-    scope: &Scope,
-    suffix: &str,
-    post: bool,
-) -> Result<(RequestBuilder, Auth)> {
-    let path = format!("/mcp/{}{suffix}", role.name());
-    let (req, auth) = authorized(server, token_origin, &path, post)?;
-    Ok((scoped(req, role, scope)?, auth))
+    fn role_request(
+        &self,
+        role: Role,
+        scope: &Scope,
+        suffix: &str,
+        post: bool,
+    ) -> Result<RequestBuilder> {
+        let path = format!("/mcp/{}{suffix}", role.name());
+        scoped(self.request(&path, post)?, role, scope)
+    }
 }
 
 /// Adds the selected company, supplier, lane or workspace to a request.
@@ -188,24 +218,25 @@ async fn deliver(request: RequestBuilder) -> Result<Response> {
 }
 
 /// Sends a request with its token. A stored login is renewed at most once: before the request if
-/// it is about to expire, otherwise after a 401, which then repeats the request.
-async fn transmit(request: RequestBuilder, auth: &Auth) -> Result<Response> {
+/// it is about to expire, otherwise after a 401, which then repeats the request. `auth` keeps the
+/// renewed login for the requests that follow.
+async fn transmit(request: RequestBuilder, auth: &mut Auth) -> Result<Response> {
     let login = match auth {
         Auth::Anonymous => return deliver(request).await,
         Auth::Pinned { token, .. } => return deliver(request.bearer_auth(token)).await,
-        Auth::Login(login) => login.as_ref(),
+        Auth::Login(login) => login.as_mut(),
     };
     let response = if login.expires_soon() && login.refresh_token.is_some() {
-        let renewed = oauth::renew(login.clone()).await?;
-        deliver(request.bearer_auth(renewed.access_token)).await?
+        *login = oauth::renew(login.clone()).await?;
+        deliver(request.bearer_auth(&login.access_token)).await?
     } else {
         let again = request.try_clone().ok_or("REQUEST_NOT_REPEATABLE")?;
         let response = deliver(request.bearer_auth(&login.access_token)).await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let renewed = oauth::renew(login.clone()).await?;
-        deliver(again.bearer_auth(renewed.access_token)).await?
+        *login = oauth::renew(login.clone()).await?;
+        deliver(again.bearer_auth(&login.access_token)).await?
     };
     if response.status() == StatusCode::UNAUTHORIZED {
         return Err("LOGIN_REQUIRED".into());
@@ -213,7 +244,7 @@ async fn transmit(request: RequestBuilder, auth: &Auth) -> Result<Response> {
     Ok(response)
 }
 
-async fn send(request: RequestBuilder, auth: &Auth) -> Result<Response> {
+async fn send(request: RequestBuilder, auth: &mut Auth) -> Result<Response> {
     let res = transmit(request, auth).await?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
@@ -239,49 +270,39 @@ pub(crate) async fn body(mut res: Response, limit: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub async fn whoami(server: &str, token_origin: Option<&str>) -> Result<(WhoAmI, Option<String>)> {
-    let (request, auth) = authorized(server, token_origin, "/api/mcp/whoami", false)?;
-    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
-    let who = WhoAmI::parse(&body(response, WHOAMI_LIMIT).await?)?;
-    Ok((who, auth.pin()))
+pub(crate) async fn whoami(gateway: &mut Gateway) -> Result<WhoAmI> {
+    let request = gateway.request("/api/mcp/whoami", false)?;
+    let response = send(request.timeout(Duration::from_secs(30)), &mut gateway.auth).await?;
+    WhoAmI::parse(&body(response, WHOAMI_LIMIT).await?)
 }
 
-pub(crate) async fn manifest(
-    server: &str,
-    role: Role,
-    scope: &Scope,
-    token_origin: Option<&str>,
-) -> Result<(Vec<u8>, Auth)> {
-    let (request, auth) = gateway(server, token_origin, role, scope, "/manifest", false)?;
-    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
-    Ok((body(response, MANIFEST_LIMIT).await?, auth))
+pub(crate) async fn manifest(gateway: &mut Gateway, role: Role, scope: &Scope) -> Result<Vec<u8>> {
+    let request = gateway.role_request(role, scope, "/manifest", false)?;
+    let response = send(request.timeout(Duration::from_secs(30)), &mut gateway.auth).await?;
+    body(response, MANIFEST_LIMIT).await
 }
 
 /// Asks for the role's GearUp Remote installer without going through a registered action.
-pub(crate) async fn remote_download_info(session: &Session) -> Result<Value> {
+pub(crate) async fn remote_download_info(
+    gateway: &mut Gateway,
+    session: &Session,
+) -> Result<Value> {
     let path = format!("/api/mcp/remote/download-info?role={}", session.role.name());
-    let (request, auth) = authorized(
-        &session.server,
-        session.token_origin.as_deref(),
-        &path,
-        false,
-    )?;
-    let request = scoped(request, session.role, &session.scope)?;
-    let response = send(request.timeout(Duration::from_secs(30)), &auth).await?;
+    let request = scoped(gateway.request(&path, false)?, session.role, &session.scope)?;
+    let response = send(request.timeout(Duration::from_secs(30)), &mut gateway.auth).await?;
     serde_json::from_slice(&body(response, ERROR_LIMIT).await?)
         .map_err(|_| "INVALID_REMOTE_INFO".into())
 }
 
 /// Asks the gateway where the release at `path` is stored. This is the only request for a release
 /// that carries the token. A digest announced with the redirect has to be `sha256`.
-pub(crate) async fn release_location(session: &Session, path: &str, sha256: &str) -> Result<Url> {
-    let (request, auth) = authorized(
-        &session.server,
-        session.token_origin.as_deref(),
-        path,
-        false,
-    )?;
-    let response = transmit(request.timeout(Duration::from_secs(30)), &auth).await?;
+pub(crate) async fn release_location(
+    gateway: &mut Gateway,
+    path: &str,
+    sha256: &str,
+) -> Result<Url> {
+    let request = gateway.request(path, false)?;
+    let response = transmit(request.timeout(Duration::from_secs(30)), &mut gateway.auth).await?;
     let status = response.status().as_u16();
     if status != 302 {
         return Err(Error::Local(format!("HTTP_{status}")));
@@ -309,10 +330,24 @@ fn redirect_target(response: &Response) -> Result<Url> {
     url(target.as_str())
 }
 
-/// Streams a release into `sink`. The storage host is not the gateway, so this uses a client of
-/// its own and sends neither a token nor a cookie, on any redirect.
+/// Streams a release into `sink`, from where `server` said it is stored. Unless the server is this
+/// computer itself, neither it nor a storage host may lead to an unencrypted or internal address.
 pub(crate) async fn download_release(
+    server: &str,
+    target: Url,
+    limit: u64,
+    sink: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<()> {
+    let local = is_loopback(&url(server)?);
+    let allowed = |hop: &Url| local || (hop.scheme() == "https" && !is_internal(hop));
+    follow_release(target, allowed, limit, sink).await
+}
+
+/// The storage host is not the gateway, so this uses a client of its own and sends neither a token
+/// nor a cookie, on any redirect. Every address has to be `allowed` before anything is sent to it.
+async fn follow_release(
     mut target: Url,
+    allowed: impl Fn(&Url) -> bool,
     limit: u64,
     mut sink: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<()> {
@@ -325,6 +360,9 @@ pub(crate) async fn download_release(
         .build()
         .map_err(|_| "CLIENT_INIT_FAILED")?;
     for _ in 0..=MAX_RELEASE_REDIRECTS {
+        if !allowed(&target) {
+            return Err("UNSAFE_URL".into());
+        }
         let mut response = client
             .get(target)
             .send()
@@ -352,16 +390,14 @@ pub(crate) async fn download_release(
     Err("TOO_MANY_REDIRECTS".into())
 }
 
-pub async fn call(session: &Session, name: &str, args: Value) -> Result<Value> {
-    let (request, auth) = gateway(
-        &session.server,
-        session.token_origin.as_deref(),
-        session.role,
-        &session.scope,
-        "",
-        true,
-    )?;
-    let request = request
+pub(crate) async fn call(
+    gateway: &mut Gateway,
+    session: &Session,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    let request = gateway
+        .role_request(session.role, &session.scope, "", true)?
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", "2025-03-26")
         .timeout(Duration::from_secs(60))
@@ -369,7 +405,7 @@ pub async fn call(session: &Session, name: &str, args: Value) -> Result<Value> {
             "jsonrpc":"2.0", "id":1, "method":"tools/call",
             "params":{"name":name,"arguments":args}
         }));
-    let response = send(request, &auth).await?;
+    let response = send(request, &mut gateway.auth).await?;
     let mut rpc: Value = if is_sse(&response) {
         events(response, |v| Ok(v["id"] == 1))
             .await?
@@ -441,20 +477,13 @@ async fn events(
     Ok(None)
 }
 
-async fn event_stream(session: &Session) -> Result<Response> {
-    let (request, auth) = gateway(
-        &session.server,
-        session.token_origin.as_deref(),
-        session.role,
-        &session.scope,
-        "",
-        false,
-    )?;
+async fn event_stream(gateway: &mut Gateway, session: &Session) -> Result<Response> {
+    let request = gateway.role_request(session.role, &session.scope, "", false)?;
     let response = send(
         request
             .timeout(Duration::from_secs(330))
             .header("accept", "text/event-stream"),
-        &auth,
+        &mut gateway.auth,
     )
     .await?;
     if !is_sse(&response) {
@@ -463,9 +492,9 @@ async fn event_stream(session: &Session) -> Result<Response> {
     Ok(response)
 }
 
-pub async fn next_event(session: &Session) -> Result<Value> {
+pub(crate) async fn next_event(gateway: &mut Gateway, session: &Session) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        events(event_stream(session).await?, |_| Ok(true))
+        events(event_stream(gateway, session).await?, |_| Ok(true))
             .await?
             .ok_or("SSE_CLOSED".into())
     })
@@ -473,7 +502,8 @@ pub async fn next_event(session: &Session) -> Result<Value> {
     .map_err(|_| "SSE_TIMEOUT")?
 }
 
-pub async fn live_reload(
+pub(crate) async fn live_reload(
+    gateway: &mut Gateway,
     session: &Session,
     max_reconnects: u8,
     mut receive: impl FnMut(&Value) -> Result<()>,
@@ -482,7 +512,7 @@ pub async fn live_reload(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(250 << (attempt - 1).min(4))).await;
         }
-        let stream = match event_stream(session).await {
+        let stream = match event_stream(gateway, session).await {
             Err(Error::Local(reason)) if reason == "NETWORK_ERROR" => continue,
             other => other?,
         };
@@ -505,7 +535,7 @@ pub async fn download(presigned: &str) -> Result<Vec<u8>> {
     let req = client()?
         .get(url(presigned)?)
         .timeout(Duration::from_secs(120));
-    body(send(req, &Auth::Anonymous).await?, TRANSFER_LIMIT).await
+    body(send(req, &mut Auth::Anonymous).await?, TRANSFER_LIMIT).await
 }
 
 pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
@@ -517,7 +547,7 @@ pub async fn upload(presigned: &str, data: Vec<u8>) -> Result<()> {
             .put(url(presigned)?)
             .timeout(Duration::from_secs(120))
             .body(data),
-        &Auth::Anonymous,
+        &mut Auth::Anonymous,
     )
     .await?;
     Ok(())
@@ -537,21 +567,95 @@ mod tests {
         for (limit, expected) in [(10, true), (9, false)] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let target = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-            let server = std::thread::spawn(move || {
+            let served = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 let _ = socket.read(&mut [0; 4096]).unwrap();
                 let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789";
                 socket.write_all(head.as_bytes()).unwrap();
             });
             let mut got = Vec::new();
-            let result = download_release(target, limit, |chunk| {
+            let server = target.to_string();
+            let result = download_release(&server, target, limit, |chunk| {
                 got.extend_from_slice(chunk);
                 Ok(())
             })
             .await;
-            server.join().unwrap();
+            served.join().unwrap();
             assert_eq!(result.is_ok(), expected, "{result:?}");
             assert!(got.len() as u64 <= limit);
         }
+    }
+
+    /// A server on the internet must not use this computer to reach into its own network.
+    #[tokio::test]
+    async fn a_public_server_cannot_lead_a_download_to_an_internal_address() {
+        for (host, internal) in [
+            ("localhost", true),
+            ("localhost.", true),
+            ("app.localhost", true),
+            ("127.0.0.1", true),
+            ("127.9.9.9", true),
+            ("2130706433", true),
+            ("0.0.0.0", true),
+            ("10.0.0.1", true),
+            ("172.16.0.1", true),
+            ("172.31.255.255", true),
+            ("192.168.1.1", true),
+            ("169.254.169.254", true),
+            ("[::1]", true),
+            ("[::]", true),
+            ("[::ffff:127.0.0.1]", true),
+            ("[::ffff:10.0.0.1]", true),
+            ("[fe80::1]", true),
+            ("[fd00::1]", true),
+            ("172.32.0.1", false),
+            ("8.8.8.8", false),
+            ("[2606:4700::1]", false),
+            ("localhost.example", false),
+            ("storage.example", false),
+        ] {
+            let target = Url::parse(&format!("https://{host}/file")).unwrap();
+            assert_eq!(is_internal(&target), internal, "{host}");
+        }
+        // Neither address may even be connected to.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        for target in [
+            format!("http://{address}/file"),
+            format!("https://{address}/file"),
+            "http://storage.example/file".to_owned(),
+        ] {
+            let target = Url::parse(&target).unwrap();
+            let result = download_release("https://gearup.kr", target, 10, |_| Ok(())).await;
+            let Err(Error::Local(reason)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(reason, "UNSAFE_URL");
+        }
+        assert!(listener.accept().is_err());
+    }
+
+    /// The first address being fine says nothing about where it redirects to.
+    #[tokio::test]
+    async fn every_redirect_of_a_download_is_checked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let next = TcpListener::bind("127.0.0.1:0").unwrap();
+        next.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/file", next.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 4096]).unwrap();
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+        });
+        let port = first.port();
+        let result = follow_release(first, |hop| hop.port() == port, 10, |_| Ok(())).await;
+        served.join().unwrap();
+        assert!(matches!(result, Err(Error::Local(reason)) if reason == "UNSAFE_URL"));
+        assert!(next.accept().is_err());
     }
 }

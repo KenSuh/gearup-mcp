@@ -51,12 +51,13 @@ cargo run --locked -p gearup-mcp-cli -- logout
 
 - `login` uses OAuth 2.1 with PKCE (S256) and a one-time callback on `127.0.0.1`. `--no-open` only prints the address, `--role` picks the role, and `--timeout-secs` (default 300) limits the wait.
 - The sign-in addresses must be on the server's own origin. Otherwise the command fails with `LOGIN_ORIGIN_MISMATCH` and sends nothing there.
+- A request to the callback without the `state` of this sign-in gets a `400` and is ignored. The command keeps waiting for the real answer, a refusal, or the timeout.
 - The tokens are kept in `GEARUP_CREDENTIALS_FILE`, or else in `credentials.json` beside the session file (`~/.gearup`), with mode `0600` on Unix. No command prints them. A new folder and `~/.gearup` get mode `0700`. Another existing folder keeps its mode, but is refused if everybody can write to it.
 - A stored login is only used for the origin that issued it, and only while `GEARUP_TOKEN` is not set. `login` fails with `TOKEN_ENV_CONFLICT` while that variable is set.
 - A token is renewed within 60 seconds of its end, or once after a `401`. If the server refuses, the command fails with `LOGIN_REQUIRED`. If the server cannot be reached or has a fault, the login is kept and the error says so (`NETWORK_ERROR`, `HTTP_503`).
 - If the account has several roles and no default, `login` keeps the login and fails with `ROLE_SELECTION_REQUIRED`. Then run `sync --role <role>`. It uses the server of the login, including its path.
 - If only the sync after a sign-in fails, the answer has `loggedIn: true`. It is `false` if the server turns the new login itself down.
-- A new login replaces the session. The role, scope, cached choices and manifest of the previous account are deleted before the new tokens are stored. Only the origin that `GEARUP_TOKEN` is pinned to stays. An access cap returns if that sign-in syncs the same company.
+- A new login replaces the session. The role, scope, cached choices and manifest of the previous account are deleted before the new tokens are stored. Only the origin that `GEARUP_TOKEN` is pinned to stays. An access cap returns if that sign-in syncs the same company. A command that is under way keeps the login it started with for all its requests, and then fails with `SESSION_CHANGED` instead of saving.
 - `logout` deletes the local files. It does not revoke the tokens on the server.
 
 ## Roles and Scopes
@@ -76,7 +77,7 @@ cargo run --locked -p gearup-mcp-cli -- logout
 | `supporter`, `admin` | Controller, `GearUpRemote.Setup.exe` | `/remote/launch` | same |
 
 - An answer that names another role's installer fails with `REMOTE_ARTIFACT_ROLE_MISMATCH`. An unreleased or disabled installer fails with `REMOTE_UNAVAILABLE`.
-- The token goes only to the gateway. The redirect to the storage host is followed by a separate client without a token or cookies, over HTTPS or loopback, up to 256 MiB.
+- The token goes only to the gateway. The redirect to the storage host is followed by a separate client without a token or cookies, up to 256 MiB. Every address has to use HTTPS and must not be `localhost` or a loopback, private or link-local IP address. Only a server on loopback may use those, also over HTTP.
 - The file appears under its final name only after its SHA-256 matches. Otherwise the download is deleted and the command fails with `REMOTE_SHA256_MISMATCH`. The CLI does not check the Authenticode signature; Windows shows the publisher when you start the installer.
 - MCP downloads stay beneath `GEARUP_FILE_ROOT` (default folder `gearup-remote`). No command starts the installer. Only `remote launch --open` opens the launch page in a browser, and MCP tools cannot do that.
 

@@ -231,6 +231,14 @@ fn lane_scope(scope: &Scope) -> Option<String> {
     ))
 }
 
+/// The `<lane>:<lane id>` of an active scope ID, which can end in `:<workspace id>`.
+fn lane_of(scope_id: &str) -> &str {
+    match scope_id.match_indices(':').nth(1) {
+        Some((end, _)) => &scope_id[..end],
+        None => scope_id,
+    }
+}
+
 impl WhoAmI {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut doc: Value = serde_json::from_slice(bytes).map_err(|_| "INVALID_WHOAMI")?;
@@ -346,10 +354,10 @@ impl WhoAmI {
                 delegated_workspaces,
                 ..
             } => {
-                // The active scope ID can carry a workspace suffix, so prefer the split fields.
+                // An individual has no active lane ID, so the lane then comes from the scope ID.
                 let active = match (active_lane, active_lane_id) {
                     (Some(lane), Some(id)) => Some(format!("{lane}:{id}")),
-                    _ => active_scope_id.clone(),
+                    _ => active_scope_id.as_deref().map(|id| lane_of(id).to_owned()),
                 };
                 // `--lane` without an ID narrows the choice to lanes of that kind.
                 let kind = wanted.lane.as_deref();
@@ -428,6 +436,46 @@ impl WhoAmI {
                     .map(SupplierAccess::name)
             }
             RoleEntry::Admin { .. } | RoleEntry::Supporter { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The gateway appends the delegated workspace to the active scope ID, but lists the lane, and
+    /// expects it back, without one.
+    #[test]
+    fn the_active_lane_leaves_out_the_workspace() {
+        for (active, lane, lane_id) in [
+            (
+                "individual_or_business:self:ws-1",
+                "individual_or_business",
+                "self",
+            ),
+            (
+                "individual_or_business:self",
+                "individual_or_business",
+                "self",
+            ),
+            ("association_member:55:ws-1", "association_member", "55"),
+        ] {
+            // Two lanes, so only the active one can decide.
+            let who = json!({"roles":[{"role":"supporter","activeScopeId":active,"activeLane":lane,
+                "activeLaneId":null,"delegatedWorkspaces":[{"workspaceId":"ws-1"}],
+                "lanes":[{"id":"association_member:55","lane":"association_member"},
+                    {"id":"individual_or_business:self","lane":"individual_or_business"}]}]});
+            let who = WhoAmI::parse(who.to_string().as_bytes()).unwrap();
+            let scope = who
+                .resolve(Role::Supporter, &Scope::default(), None)
+                .unwrap();
+            assert_eq!(scope.lane.as_deref(), Some(lane), "{active}");
+            assert_eq!(scope.lane_id.as_deref(), Some(lane_id), "{active}");
+            assert_eq!(scope.delegated_workspace.as_deref(), Some("ws-1"));
+            let cookie = scope.cookie(Role::Supporter).unwrap().unwrap();
+            assert_eq!(cookie, format!("gearup_mcp_lane={lane}:{lane_id}"));
         }
     }
 }

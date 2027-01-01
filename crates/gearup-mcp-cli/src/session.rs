@@ -1,8 +1,9 @@
 use crate::{
     Result,
-    credentials::{self, missing},
+    credentials::{Credentials, Stored, missing},
     read_file,
     registry_sync::Manifest,
+    remote_bridge::Gateway,
     whoami::WhoAmI,
 };
 use clap::ValueEnum;
@@ -308,12 +309,23 @@ pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<Snapsh
     Ok(previous)
 }
 
-/// The session file and the sign-in at one moment. A session is only saved while both are still the
-/// same, so what one account was told is never saved for another.
-#[derive(PartialEq)]
+/// The session file and the sign-in at one moment. All requests of an operation use this sign-in,
+/// so the scope of one account never goes out with the token of another. A session is only saved
+/// while both are still the same, so what one account was told is never saved for another.
 pub(crate) struct Snapshot {
     file: SessionFile,
-    login: Option<String>,
+    login: Stored,
+}
+
+/// Names the sign-in in `login`. A renewal keeps it, so new tokens alone change nothing here.
+fn login_id(login: &Stored) -> Option<&str> {
+    Some(&login.as_ref().ok()?.as_ref()?.login_id)
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.file == other.file && login_id(&self.login) == login_id(&other.login)
+    }
 }
 
 #[derive(PartialEq)]
@@ -332,10 +344,38 @@ enum SessionFile {
 
 impl Snapshot {
     pub(crate) fn read() -> Result<Self> {
-        Ok(Self {
-            file: SessionFile::read()?,
-            login: credentials::login_id(),
-        })
+        Self::read_from(SessionFile::read, Credentials::load)
+    }
+
+    /// Another sign-in replaces both files one after the other. If it did so between these reads,
+    /// they belong to different accounts and are repeated.
+    fn read_from(
+        file: impl Fn() -> Result<SessionFile>,
+        mut login: impl FnMut() -> Stored,
+    ) -> Result<Self> {
+        let mut before = login();
+        loop {
+            let file = file()?;
+            let after = login();
+            if login_id(&before) == login_id(&after) {
+                return Ok(Self { file, login: after });
+            }
+            before = after;
+        }
+    }
+
+    /// Connects to `server` with the sign-in of this snapshot.
+    pub(crate) fn gateway(&self, server: &str) -> Result<Gateway> {
+        Gateway::new(server, self.saved_origin().as_deref(), &self.login)
+    }
+
+    /// The server of the stored login. GEARUP_TOKEN replaces the login, so then there is none.
+    pub(crate) fn login_server(&self) -> Result<Option<String>> {
+        if env::var_os("GEARUP_TOKEN").is_some() {
+            return Ok(None);
+        }
+        let login = self.login.as_ref().map_err(|reason| *reason)?;
+        Ok(login.as_ref().map(|login| login.server.clone()))
     }
 
     fn pin(&self) -> Option<Pin> {
@@ -418,10 +458,6 @@ impl Session {
         }
     }
 
-    pub fn load(role: Option<Role>) -> Result<Option<Self>> {
-        Snapshot::read()?.session(role)
-    }
-
     pub(crate) fn save(&mut self, expected: Option<&Snapshot>) -> Result<()> {
         let path = prepare()?;
         let _held = lock(&path)?;
@@ -460,4 +496,45 @@ pub fn status(session: Option<&Session>, role: Option<Role>) -> Value {
         "manifestSha256":session.map(|s|&s.manifest.sha256),
         "availableContext":session.and_then(|s|s.available_context.as_ref()),
         "localEngines":["gearup-media","gearup-ooxml","gearup-floorplan","gearup-landing-validator"]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Part of V421CLI-C1. Another account signs in between the reads of the two files.
+    #[test]
+    fn a_snapshot_never_joins_two_sign_ins() {
+        let login = |id: &str| -> Stored {
+            Ok(Some(Credentials {
+                login_id: id.into(),
+                server: String::new(),
+                origin: String::new(),
+                token_endpoint: String::new(),
+                client_id: String::new(),
+                access_token: String::new(),
+                refresh_token: None,
+                expires_at_epoch_secs: 0,
+            }))
+        };
+        let bytes = |text: &str| SessionFile::Bytes(text.into());
+        // The login that each read finds, and the session file that goes with the last one.
+        for (logins, files, expected) in [
+            (vec!["a", "a"], vec!["a"], ("a", "a")),
+            (vec!["a", "b", "b"], vec!["a", "b"], ("b", "b")),
+            (vec!["a", "b", "b"], vec!["b", "b"], ("b", "b")),
+            (vec!["a", "b", "c", "c"], vec!["a", "b", "c"], ("c", "c")),
+        ] {
+            let files = std::cell::RefCell::new(files.into_iter());
+            let mut logins = logins.into_iter();
+            let snapshot = Snapshot::read_from(
+                || Ok(bytes(files.borrow_mut().next().unwrap())),
+                || login(logins.next().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(login_id(&snapshot.login), Some(expected.0));
+            assert!(snapshot.file == bytes(expected.1));
+            assert!(logins.next().is_none() && files.borrow_mut().next().is_none());
+        }
+    }
 }

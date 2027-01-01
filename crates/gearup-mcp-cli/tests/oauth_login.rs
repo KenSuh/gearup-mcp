@@ -23,6 +23,11 @@ const TOKEN: &str = "POST /api/mcp/oauth/token";
 const WHOAMI: &str = "GET /api/mcp/whoami";
 const MANIFEST: &str = "GET /mcp/demand/manifest";
 const CALL: &str = "POST /mcp/demand";
+const WATCH: &str = "GET /mcp/demand";
+const REMOTE_INFO: &str = "GET /api/mcp/remote/download-info?role=demand";
+const RELEASE: &str = "GET /downloads/remote/win-x64/GearUpRemote.exe";
+/// The valid token of another account that signs in while a command is under way.
+const OTHER_TOKEN: &str = "another-secret-1";
 const CODE: &str = "one-time-code";
 const DONE: &str = "GearUp MCP 로그인이 완료되었습니다. 이 창을 닫아도 됩니다.";
 
@@ -30,6 +35,13 @@ struct Request {
     line: String,
     headers: String,
     body: String,
+}
+
+impl Request {
+    fn bears(&self, token: &str) -> bool {
+        self.headers
+            .contains(&format!("authorization: Bearer {token}\r\n"))
+    }
 }
 
 type Act = Box<dyn FnOnce() + Send>;
@@ -52,6 +64,8 @@ struct Gateway {
     refuses_renewal: bool,
     roles: Value,
     default_role: Value,
+    /// The actions in the manifest.
+    actions: Value,
     /// The path of the server's address, such as `/base`. Nothing is served outside it.
     base: String,
     /// Runs once while the named request is being answered.
@@ -115,28 +129,36 @@ impl Gateway {
             }
             _ => {}
         }
-        let bearer = format!("authorization: Bearer access-secret-{}\r\n", self.issued);
-        if self.locked_out || !request.headers.contains(&bearer) {
+        let issued = format!("access-secret-{}", self.issued);
+        let accepted = [issued.as_str(), OTHER_TOKEN]
+            .iter()
+            .any(|token| request.bears(token));
+        if self.locked_out || !accepted {
             let error = json!({"jsonrpc":"2.0","id":null,
                 "error":{"code":-32001,"message":"MCP_UNAUTHENTICATED"}});
             return (401, error.to_string());
         }
         let reply = match line.as_str() {
             WHOAMI => json!({"sub":"subject","defaultRole":self.default_role,"roles":self.roles}),
-            MANIFEST => manifest("demand"),
-            "GET /mcp/supplier/manifest" => manifest("supplier"),
-            CALL => {
-                json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true,"kind":"x"}}})
-            }
+            MANIFEST => manifest("demand", &self.actions),
+            "GET /mcp/supplier/manifest" => manifest("supplier", &json!([])),
+            CALL => json!({"jsonrpc":"2.0","id":1,
+                "result":{"structuredContent":{"ok":true,"kind":"x","id":"101"}}}),
+            REMOTE_INFO => json!({"enabled":true,"available":true,"role":"demand",
+                "remoteRole":"host","artifactKind":"portable","fileName":"GearUpRemote.exe",
+                "downloadPath":"/downloads/remote/win-x64/GearUpRemote.exe",
+                "launchPath":"/remote/host","sha256":"0".repeat(64)}),
+            // A stream that ends at once, so the client connects again.
+            WATCH => return (200, String::new()),
             _ => return (404, String::new()),
         };
         (200, reply.to_string())
     }
 }
 
-fn manifest(role: &str) -> Value {
+fn manifest(role: &str, actions: &Value) -> Value {
     let mut manifest = json!({"role":role,
-        "byoAgentPhases":["context_fetch","agent_local","validate_save"],"actions":[]});
+        "byoAgentPhases":["context_fetch","agent_local","validate_save"],"actions":actions});
     let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
     manifest["manifestSha256"] = json!(digest);
     manifest
@@ -194,6 +216,7 @@ impl Mock {
             refuses_renewal: false,
             roles: json!([demand()]),
             default_role: Value::Null,
+            actions: json!([]),
             base: base.to_owned(),
             meanwhile: None,
             log: Vec::new(),
@@ -207,10 +230,15 @@ impl Mock {
                 };
                 let mut gateway = served.lock().unwrap();
                 let (status, content) = gateway.answer(&request);
+                let kind = if request.line == WATCH {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
                 gateway.log.push(request);
                 let _ = write!(
                     socket,
-                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}",
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}",
                     content.len()
                 );
             }
@@ -550,25 +578,31 @@ fn login_stores_the_tokens_and_syncs_the_account() {
     assert_eq!(mock.count(TOKEN), 1, "a fresh token is not renewed");
 }
 
+/// Anything on this computer can reach the callback, so a request without the state of the login is
+/// refused and changes nothing: the login keeps waiting for its own answer.
 #[test]
-fn a_callback_that_does_not_belong_to_the_login_is_refused() {
+fn a_callback_that_does_not_belong_to_the_login_does_not_end_it() {
     let wrong = "A".repeat(43);
-    for query in [
-        vec![("code", CODE), ("state", wrong.as_str())],
-        vec![("code", CODE), ("state", "")],
-        vec![("code", CODE)],
-    ] {
-        let mock = Mock::new();
-        let cli = Cli::new();
-        let login = cli.login(&mock, &[]);
-        let page = login.visit(&query);
-        assert!(page.starts_with("HTTP/1.1 400"), "{page}");
-        assert!(!page.contains(DONE), "{page}");
-        let value = login.finish(1);
-        assert_eq!(value["error"], "LOGIN_STATE_MISMATCH");
-        assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
-        assert!(!cli.credentials_path().exists());
+    let mock = Mock::new();
+    let cli = Cli::new();
+    let login = cli.login(&mock, &[]);
+    for answer in [Some(("code", CODE)), Some(("error", "access_denied")), None] {
+        for state in [None, Some(""), Some(wrong.as_str())] {
+            let query: Vec<_> = answer
+                .into_iter()
+                .chain(state.map(|state| ("state", state)))
+                .collect();
+            let page = login.visit(&query);
+            assert!(page.starts_with("HTTP/1.1 400"), "{query:?}: {page}");
+            assert!(!page.contains(DONE), "{page}");
+            assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
+            assert!(!cli.credentials_path().exists());
+        }
     }
+    let value = login.approve(&mock).finish(0);
+    assert_eq!(value["loggedIn"], true);
+    assert_eq!(value["company"], "101");
+    assert_eq!(mock.lines(), [METADATA, TOKEN, WHOAMI, MANIFEST]);
 }
 
 #[test]
@@ -719,9 +753,15 @@ fn a_refused_exchange_is_shown_in_the_browser_too() {
 fn login_gives_up_after_the_timeout() {
     let mock = Mock::new();
     let cli = Cli::new();
-    let value = cli.login(&mock, &["--timeout-secs", "1"]).finish(1);
-    assert_eq!(value["error"], "LOGIN_TIMEOUT");
-    assert!(!cli.credentials_path().exists());
+    for stray in [false, true] {
+        let login = cli.login(&mock, &["--timeout-secs", "2"]);
+        if stray {
+            let page = login.visit(&[("code", CODE), ("state", "stray")]);
+            assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+        }
+        assert_eq!(login.finish(1)["error"], "LOGIN_TIMEOUT");
+        assert!(!cli.credentials_path().exists());
+    }
 }
 
 #[test]
@@ -773,9 +813,13 @@ fn a_401_renews_once_and_repeats_the_request() {
             assert_eq!(gateway.log[0].body, gateway.log[2].body);
         }
         // Every kind of request goes the same way.
-        for (args, line) in [
-            (vec!["whoami"], WHOAMI),
-            (vec!["sync", "--server", &mock.url], WHOAMI),
+        for (args, lines) in [
+            (vec!["whoami"], vec![WHOAMI, TOKEN, WHOAMI]),
+            // The requests that follow already use the renewed token.
+            (
+                vec!["sync", "--server", &mock.url],
+                vec![WHOAMI, TOKEN, WHOAMI, MANIFEST],
+            ),
         ] {
             if !rotates {
                 break;
@@ -783,7 +827,7 @@ fn a_401_renews_once_and_repeats_the_request() {
             mock.forget();
             cli.edit_credentials("accessToken", json!("stale-secret-0"));
             cli.run(&args, 0);
-            assert_eq!(mock.lines()[..3], [line, TOKEN, line]);
+            assert_eq!(mock.lines(), lines);
         }
     }
 }
@@ -1170,40 +1214,143 @@ fn another_account_never_inherits_the_previous_selection() {
     assert_eq!(json_file(&cli.session_path())["tokenOrigin"], mock.url);
 }
 
-/// Part of V421CLI-C1: a command that is under way while another account signs in.
+/// What a login of another account does to the files while a command waits for an answer.
+fn another_account_signs_in(cli: &Cli) -> Act {
+    let (session, credentials) = (cli.session_path(), cli.credentials_path());
+    Box::new(move || {
+        let _ = fs::remove_file(session);
+        let mut saved = json_file(&credentials);
+        saved["loginId"] = json!("another-login");
+        saved["accessToken"] = json!(OTHER_TOKEN);
+        fs::write(&credentials, saved.to_string()).unwrap();
+    })
+}
+
+/// Guard of V421CLI-C1: a command that is under way while another account signs in. Every request it
+/// still sends carries the token it started with. The gateway would accept the other one, so only
+/// the headers show a mix, and nothing that the first account was told is saved for the second.
 #[test]
 fn a_login_during_a_command_does_not_mix_two_accounts() {
-    // What a login of another account does to the file while this command waits for an answer.
-    let replace_login = |cli: &Cli| {
-        let path = cli.credentials_path();
-        move || {
-            let mut saved = json_file(&path);
-            saved["loginId"] = json!("another-login");
-            saved["accessToken"] = json!("another-secret-1");
-            fs::write(&path, saved.to_string()).unwrap();
-        }
-    };
-    // The roles and the manifest of the first account are not saved for the second one.
-    for at in [WHOAMI, MANIFEST] {
+    let switch_company = json!([{"role":"demand","id":"demand.company.switch","domain":"company",
+        "title":"Switch","description":"Switch","companySwitchRequired":false,
+        "delegatedWorkspaceRequired":false,"mutationRisk":"low","byoAgentPhase":"context_fetch",
+        "editorKind":null,"interactiveOp":null,"apiRoute":"POST /api/mcp/demand/company",
+        "binding":"gateway_contract","localEngineCapability":null,
+        "inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}]);
+    let run_switch = [
+        "actions",
+        "run",
+        "demand.company.switch",
+        "--input-json",
+        "{}",
+    ];
+    // The command, whether it starts with a session, when the other account signs in, every request
+    // that is sent, and how the command ends.
+    type Case<'a> = (&'a [&'a str], bool, &'static str, &'a [&'a str], &'a str);
+    let cases: [Case; 9] = [
+        (
+            &["sync"],
+            false,
+            WHOAMI,
+            &[WHOAMI, MANIFEST],
+            "SESSION_CHANGED",
+        ),
+        (
+            &["sync"],
+            false,
+            MANIFEST,
+            &[WHOAMI, MANIFEST],
+            "SESSION_CHANGED",
+        ),
+        (
+            &["sync"],
+            true,
+            WHOAMI,
+            &[WHOAMI, MANIFEST],
+            "SESSION_CHANGED",
+        ),
+        (
+            &["sync", "--role", "demand"],
+            true,
+            MANIFEST,
+            &[MANIFEST, WHOAMI],
+            "SESSION_CHANGED",
+        ),
+        (
+            &["switch", "--company", "101"],
+            true,
+            WHOAMI,
+            &[WHOAMI, MANIFEST],
+            "SESSION_CHANGED",
+        ),
+        (
+            &run_switch,
+            true,
+            CALL,
+            &[CALL, MANIFEST, WHOAMI],
+            "SESSION_CHANGED",
+        ),
+        (
+            &run_switch,
+            true,
+            MANIFEST,
+            &[CALL, MANIFEST, WHOAMI],
+            "SESSION_CHANGED",
+        ),
+        (
+            &["remote", "download"],
+            true,
+            REMOTE_INFO,
+            &[REMOTE_INFO, RELEASE],
+            "HTTP_404",
+        ),
+        (
+            &["watch", "--max-reconnects", "1"],
+            true,
+            WATCH,
+            &[WATCH, WATCH],
+            "SSE_CLOSED",
+        ),
+    ];
+    for (args, synced, at, lines, error) in cases {
         let mock = Mock::new();
+        mock.set(|gateway| gateway.actions = switch_company.clone());
         let cli = Cli::new();
         cli.signed_in(&mock);
-        fs::remove_file(cli.session_path()).unwrap();
-        let act = replace_login(&cli);
-        mock.set(|gateway| gateway.meanwhile = Some((at, Box::new(act))));
-        cli.run(&["sync", "--server", &mock.url], 1);
-        assert!(!cli.session_path().exists(), "{at}");
+        if !synced {
+            fs::remove_file(cli.session_path()).unwrap();
+        }
+        let act = another_account_signs_in(&cli);
+        mock.set(|gateway| gateway.meanwhile = Some((at, act)));
+        assert_eq!(cli.run(args, 1)["error"], error, "{args:?} at {at}");
+        assert!(!cli.session_path().exists(), "{args:?} at {at}");
+        assert_eq!(mock.lines(), lines, "{args:?} at {at}");
+        let gateway = mock.gateway.lock().unwrap();
+        for request in &gateway.log {
+            let Request { line, headers, .. } = request;
+            assert!(!headers.contains(OTHER_TOKEN), "{args:?} at {at}: {line}");
+            assert!(request.bears("access-secret-1"), "{args:?} at {at}: {line}");
+        }
+        // The manifest and the action are asked for with the company of the first account.
+        for request in gateway
+            .log
+            .iter()
+            .filter(|r| [MANIFEST, CALL].contains(&&*r.line))
+        {
+            let company = "x-gearup-active-tenant: 101\r\n";
+            assert!(request.headers.contains(company), "{}", request.headers);
+        }
     }
     // A request for the first account's company is not repeated with the second one's token.
     let mock = Mock::new();
     let cli = Cli::new();
     cli.signed_in(&mock);
     cli.edit_credentials("accessToken", json!("stale-secret-0"));
-    let act = replace_login(&cli);
-    mock.set(|gateway| gateway.meanwhile = Some((CALL, Box::new(act))));
+    let act = another_account_signs_in(&cli);
+    mock.set(|gateway| gateway.meanwhile = Some((CALL, act)));
     assert_eq!(taxonomy(&cli, 1)["error"], "SESSION_CHANGED");
     assert_eq!(mock.lines(), [CALL]);
-    assert!(!mock.sent("another-secret-1"));
+    assert!(!mock.sent(OTHER_TOKEN));
 }
 
 /// The narrower access a user set is no leftover of an account: signing in again keeps it on a
@@ -1231,38 +1378,33 @@ fn signing_in_again_keeps_the_access_cap() {
 #[test]
 fn a_refusal_counts_only_with_the_state_of_the_login() {
     let wrong = "A".repeat(43);
-    for code in ["access_denied", "<script>x</script>"] {
-        for (state, error, oauth) in [
-            (None, "LOGIN_STATE_MISMATCH", None),
-            (Some(""), "LOGIN_STATE_MISMATCH", None),
-            (Some(wrong.as_str()), "LOGIN_STATE_MISMATCH", None),
-            (
-                Some("matching"),
-                "LOGIN_DENIED",
-                Some(code).filter(|code| *code == "access_denied"),
-            ),
+    for (code, oauth) in [
+        ("access_denied", json!("access_denied")),
+        ("<script>x</script>", Value::Null),
+    ] {
+        let mock = Mock::new();
+        let cli = Cli::new();
+        let login = cli.login(&mock, &[]);
+        let asked = login.asked();
+        for (state, denied) in [
+            (None, false),
+            (Some(""), false),
+            (Some(wrong.as_str()), false),
+            (Some(asked["state"].as_str()), true),
         ] {
-            let mock = Mock::new();
-            let cli = Cli::new();
-            let login = cli.login(&mock, &[]);
-            let asked = login.asked();
             let mut query = vec![("error", code)];
-            query.extend(state.map(|state| {
-                let matching = state == "matching";
-                ("state", if matching { &asked["state"] } else { state })
-            }));
+            query.extend(state.map(|state| ("state", state)));
             let page = login.visit(&query);
             assert!(page.starts_with("HTTP/1.1 400"), "{page}");
             assert!(!page.contains("<script>") && !page.contains(DONE), "{page}");
-            let cancelled = page.contains("취소");
-            assert_eq!(cancelled, error == "LOGIN_DENIED", "{state:?}: {page}");
-            let value = login.finish(1);
-            assert_eq!(value["error"], error, "{state:?}");
-            assert_eq!(value["oauthError"], json!(oauth));
-            assert!(!value.to_string().contains("script"));
-            assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
-            assert!(!cli.credentials_path().exists());
+            assert_eq!(page.contains("취소"), denied, "{state:?}: {page}");
         }
+        let value = login.finish(1);
+        assert_eq!(value["error"], "LOGIN_DENIED");
+        assert_eq!(value["oauthError"], oauth);
+        assert!(!value.to_string().contains("script"));
+        assert_eq!(mock.lines(), [METADATA], "no code may be exchanged");
+        assert!(!cli.credentials_path().exists());
     }
 }
 
