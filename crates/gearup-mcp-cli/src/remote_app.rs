@@ -29,7 +29,6 @@ struct Installer {
     artifact_kind: &'static str,
     file_name: &'static str,
     download_path: &'static str,
-    launch_path: &'static str,
 }
 
 const HOST: Installer = Installer {
@@ -37,7 +36,6 @@ const HOST: Installer = Installer {
     artifact_kind: "portable",
     file_name: "GearUpRemote.exe",
     download_path: "/downloads/remote/win-x64/GearUpRemote.exe",
-    launch_path: "/remote/host",
 };
 
 const CONTROLLER: Installer = Installer {
@@ -45,7 +43,6 @@ const CONTROLLER: Installer = Installer {
     artifact_kind: "setup",
     file_name: "GearUpRemote.Setup.exe",
     download_path: "/downloads/remote/win-x64/GearUpRemote.Setup.exe",
-    launch_path: "/remote/launch",
 };
 
 impl Installer {
@@ -54,6 +51,15 @@ impl Installer {
             Role::Demand | Role::Supplier => &HOST,
             Role::Supporter | Role::Admin => &CONTROLLER,
         }
+    }
+}
+
+/// The page that a person of this role opens. It is never `/remote/host`, which refuses a visit
+/// without the values that only the app adds.
+fn launch_path(role: Role) -> &'static str {
+    match role {
+        Role::Demand | Role::Supplier | Role::Supporter => "/remote/launch",
+        Role::Admin => "/admin",
     }
 }
 
@@ -84,7 +90,7 @@ impl ReleaseInfo {
             (&info.artifact_kind, expected.artifact_kind),
             (&info.file_name, expected.file_name),
             (&info.download_path, expected.download_path),
-            (&info.launch_path, expected.launch_path),
+            (&info.launch_path, launch_path(role)),
         ]
         .into_iter()
         .all(|(told, expected)| match told {
@@ -119,6 +125,7 @@ impl ReleaseInfo {
     /// Every URL is built on the synced server, never taken from the answer.
     fn describe(&self, server: &str) -> Value {
         let installer = Installer::of(self.role);
+        let launch_path = launch_path(self.role);
         json!({
             "ok":true,
             "enabled":self.enabled,
@@ -132,8 +139,8 @@ impl ReleaseInfo {
             "version":self.version,
             "sha256":self.sha256.as_ref().map(|s| s.to_ascii_lowercase()),
             "authenticodePublisher":self.authenticode_publisher,
-            "launchPath":installer.launch_path,
-            "launchUrl":format!("{server}{}", installer.launch_path),
+            "launchPath":launch_path,
+            "launchUrl":format!("{server}{launch_path}"),
             "sessionPath":SESSION_PATH,
             "sessionUrl":format!("{server}{SESSION_PATH}"),
             "manualConsentRequired":true,

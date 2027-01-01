@@ -19,10 +19,10 @@ const INSTALLER: &[u8] = b"MZ\x90\x00 synthetic installer \xff\xfe";
 const PORTABLE: &str = "GearUpRemote.exe";
 const SETUP: &str = "GearUpRemote.Setup.exe";
 const ROLES: [(&str, &str, &str, &str, &str); 4] = [
-    ("demand", "host", "portable", PORTABLE, "/remote/host"),
-    ("supplier", "host", "portable", PORTABLE, "/remote/host"),
+    ("demand", "host", "portable", PORTABLE, "/remote/launch"),
+    ("supplier", "host", "portable", PORTABLE, "/remote/launch"),
     ("supporter", "controller", "setup", SETUP, "/remote/launch"),
-    ("admin", "controller", "setup", SETUP, "/remote/launch"),
+    ("admin", "controller", "setup", SETUP, "/admin"),
 ];
 
 struct Request {
@@ -526,8 +526,24 @@ fn answers_for_another_role_are_refused() {
             json!({"downloadPath":"@storage.example/GearUpRemote.exe"}),
             "REMOTE_ARTIFACT_ROLE_MISMATCH",
         ),
+        // This page refuses a visit that does not come from the app.
         (
             "demand",
+            json!({"launchPath":"/remote/host"}),
+            "REMOTE_ARTIFACT_ROLE_MISMATCH",
+        ),
+        (
+            "supplier",
+            json!({"launchPath":"/remote/host"}),
+            "REMOTE_ARTIFACT_ROLE_MISMATCH",
+        ),
+        (
+            "supporter",
+            json!({"launchPath":"/admin"}),
+            "REMOTE_ARTIFACT_ROLE_MISMATCH",
+        ),
+        (
+            "admin",
             json!({"launchPath":"/remote/launch"}),
             "REMOTE_ARTIFACT_ROLE_MISMATCH",
         ),
@@ -752,32 +768,35 @@ fn mcp_guide_works_without_a_file_root_and_never_opens() {
 fn only_an_explicit_open_starts_the_browser() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (gateway, _storage) = release(info("demand"), INSTALLER);
-    let cli = Cli::synced(&gateway, "demand");
-    let bin = cli.dir.path().join("bin");
-    let log = cli.dir.path().join("opened");
-    fs::create_dir(&bin).unwrap();
-    let launcher = |code: i32| {
-        for name in ["open", "xdg-open"] {
-            let script =
-                format!("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > \"$OPENED\"\nexit {code}\n");
-            fs::write(bin.join(name), script).unwrap();
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    };
-    let launch = |args: &[&str], code: i32| {
-        let mut cmd = cli.command();
-        cmd.env("PATH", &bin).env("OPENED", &log);
-        finish(cmd.args(["remote", "launch"]).args(args), code)
-    };
-    launcher(0);
-    assert!(launch(&[], 0)["opened"].is_null());
-    assert!(!log.exists());
-    assert_eq!(launch(&["--open"], 0)["opened"], true);
-    let expected = format!("1\n{}/remote/host\n", gateway.url);
-    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
-    launcher(3);
-    assert_eq!(launch(&["--open"], 1)["error"], "BROWSER_OPEN_FAILED");
+    // An admin goes straight to the admin page, not through the pages of the other roles.
+    for (role, _, _, _, page) in ROLES {
+        let (gateway, _storage) = release(info(role), INSTALLER);
+        let cli = Cli::synced(&gateway, role);
+        let bin = cli.dir.path().join("bin");
+        let log = cli.dir.path().join("opened");
+        fs::create_dir(&bin).unwrap();
+        let launcher = |code: i32| {
+            for name in ["open", "xdg-open"] {
+                let script =
+                    format!("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > \"$OPENED\"\nexit {code}\n");
+                fs::write(bin.join(name), script).unwrap();
+                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let launch = |args: &[&str], code: i32| {
+            let mut cmd = cli.command();
+            cmd.env("PATH", &bin).env("OPENED", &log);
+            finish(cmd.args(["remote", "launch"]).args(args), code)
+        };
+        launcher(0);
+        assert!(launch(&[], 0)["opened"].is_null());
+        assert!(!log.exists());
+        assert_eq!(launch(&["--open"], 0)["opened"], true);
+        let expected = format!("1\n{}{page}\n", gateway.url);
+        assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+        launcher(3);
+        assert_eq!(launch(&["--open"], 1)["error"], "BROWSER_OPEN_FAILED");
+    }
 }
 
 #[test]

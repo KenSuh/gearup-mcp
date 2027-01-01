@@ -73,8 +73,9 @@ cargo run --locked -p gearup-mcp-cli -- logout
 
 | Role | Installer | Launch page | MCP tools |
 | --- | --- | --- | --- |
-| `demand`, `supplier` | Host, `GearUpRemote.exe` | `/remote/host` | `gearup.remote_info`, `gearup.remote_download`, `gearup.remote_launch_guide` |
-| `supporter`, `admin` | Controller, `GearUpRemote.Setup.exe` | `/remote/launch` | same |
+| `demand`, `supplier` | Host, `GearUpRemote.exe` | `/remote/launch` | `gearup.remote_info`, `gearup.remote_download`, `gearup.remote_launch_guide` |
+| `supporter` | Controller, `GearUpRemote.Setup.exe` | `/remote/launch` | same |
+| `admin` | Controller, `GearUpRemote.Setup.exe` | `/admin` | same |
 
 - An answer that names another role's installer fails with `REMOTE_ARTIFACT_ROLE_MISMATCH`. An unreleased or disabled installer fails with `REMOTE_UNAVAILABLE`.
 - The token goes only to the gateway. The redirect to the storage host is followed by a separate client without a token or cookies, up to 256 MiB. Every address has to use HTTPS and must not be `localhost` or a loopback, private or link-local IP address. Only a server on loopback may use those, also over HTTP.

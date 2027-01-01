@@ -147,7 +147,7 @@ impl Gateway {
             REMOTE_INFO => json!({"enabled":true,"available":true,"role":"demand",
                 "remoteRole":"host","artifactKind":"portable","fileName":"GearUpRemote.exe",
                 "downloadPath":"/downloads/remote/win-x64/GearUpRemote.exe",
-                "launchPath":"/remote/host","sha256":"0".repeat(64)}),
+                "launchPath":"/remote/launch","sha256":"0".repeat(64)}),
             // A stream that ends at once, so the client connects again.
             WATCH => return (200, String::new()),
             _ => return (404, String::new()),
