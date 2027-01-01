@@ -1,7 +1,7 @@
 use crate::{
     Error, Result, failure, field, local_engines, read_file, remote_app,
     remote_bridge::{self, Gateway},
-    session::{self, Role, Scope, Session, Snapshot, SwitchTarget},
+    session::{self, Role, Scope, Session, SignIn, Snapshot, SwitchTarget},
     whoami::WhoAmI,
 };
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,7 @@ pub async fn sync(
             role,
             scope,
             token_origin: None,
+            login_id: None,
             manifest: Manifest::parse(&bytes, role, true)?,
             available_context: None,
         };
@@ -217,22 +218,18 @@ pub async fn sync(
         wanted: scope,
         context: saved.as_ref().and_then(|s| s.available_context.clone()),
         saved: saved.map(|s| s.scope),
+        capped: snapshot.capped_scope(&server, role),
     };
     refresh
         .run(&mut snapshot.gateway(&server)?, &snapshot)
         .await
 }
 
-/// Syncs the account of a login that was just stored. Of the `previous` session only the access cap
+/// Syncs the account of a login that was just stored. Of the previous session only the access cap
 /// can return, which never widens anything.
-pub(crate) async fn sign_in(
-    server: &str,
-    role: Option<Role>,
-    previous: &Snapshot,
-) -> Result<Value> {
-    let snapshot = Snapshot::read()?;
+pub(crate) async fn sign_in(server: &str, role: Option<Role>, files: &SignIn) -> Result<Value> {
     let wanted = Scope::default();
-    let session = connect(server, role, &wanted, None, &snapshot, previous).await?;
+    let session = connect(server, role, &wanted, None, &files.current, &files.previous).await?;
     let mut status = session::status(Some(&session), None);
     status["scope"] = json!(session.scope);
     Ok(status)
@@ -254,12 +251,12 @@ async fn connect(
     let role = who.choose_role(role)?;
     let current = current.filter(|s| s.role == role).map(|s| &s.scope);
     let mut scope = who.resolve(role, wanted, current)?;
-    let saved = capped.saved_for(&server, role);
-    scope.settle_cap(wanted, saved.as_ref().map(|s| &s.scope));
+    scope.settle_cap(wanted, capped.capped_scope(&server, role).as_ref());
     let manifest = fetch_manifest(&mut gateway, role, &scope).await?;
     let mut session = Session {
         server,
         token_origin: gateway.pin().or(expected.saved_origin()),
+        login_id: None,
         role,
         scope,
         manifest,
@@ -284,6 +281,8 @@ struct Refresh {
     /// The scope this sync replaces, if it belongs to the same server and role. It supplies what
     /// `wanted` leaves out, from the first request on.
     saved: Option<Scope>,
+    /// The scope whose access cap still holds. It can come from a sign-in before this one.
+    capped: Option<Scope>,
     context: Option<WhoAmI>,
     /// Look the scope up even if nothing seems to be missing.
     ask_whoami: bool,
@@ -296,12 +295,13 @@ impl Refresh {
             Some(saved) => self.wanted.clone().inherit(saved),
             None => self.wanted.clone(),
         };
-        scope.settle_cap(&self.wanted, self.saved.as_ref());
+        scope.settle_cap(&self.wanted, self.capped.as_ref());
         scope.cookie(self.role)?;
         let manifest = fetch_manifest(gateway, self.role, &scope).await?;
         let mut session = Session {
             server: gateway.server().to_owned(),
             token_origin: gateway.pin().or(expected.saved_origin()),
+            login_id: None,
             role: self.role,
             scope,
             manifest,
@@ -315,7 +315,12 @@ impl Refresh {
                 || session.scope_incomplete())
         {
             warning = session
-                .complete_scope(gateway, &self.wanted, self.saved.as_ref())
+                .complete_scope(
+                    gateway,
+                    &self.wanted,
+                    self.saved.as_ref(),
+                    self.capped.as_ref(),
+                )
                 .await?;
         }
         session.save(Some(expected))?;
@@ -427,17 +432,23 @@ async fn whoami_for_session(pinned: Option<Role>, snapshot: &Snapshot) -> Result
 }
 
 /// First use of an MCP server without `--role`, or of `gearup remote`: signs in from the
-/// environment or with the stored login.
-async fn bootstrap(snapshot: &Snapshot) -> Result<()> {
+/// environment or with the stored login. Returns the files with the new session. The operation
+/// belongs to the login in `snapshot`, so it ends if another sign-in has taken its place by then.
+async fn bootstrap(snapshot: &Snapshot) -> Result<Snapshot> {
     let server = known_server(None, snapshot)?;
     if !snapshot.gateway(&server)?.is_authenticated() {
         return Err("SYNC_REQUIRED".into());
     }
     match connect(&server, None, &Scope::default(), None, snapshot, snapshot).await {
         // A concurrent request or process created the session first. Use that one.
-        Err(Error::Local(reason)) if reason == "SESSION_CHANGED" => Ok(()),
-        result => result.map(|_| ()),
+        Err(Error::Local(reason)) if reason == "SESSION_CHANGED" => {}
+        result => drop(result?),
     }
+    let synced = Snapshot::read()?;
+    if !synced.same_login(snapshot) {
+        return Err("LOGIN_CHANGED".into());
+    }
+    Ok(synced)
 }
 
 impl Session {
@@ -455,12 +466,14 @@ impl Session {
     }
 
     /// Fills what `wanted` leaves out from whoami, preferring the `kept` selection while it is
-    /// still granted. Returns a warning and changes nothing if whoami is unavailable.
+    /// still granted. The access cap in `capped` holds if its company is selected again. Returns a
+    /// warning and changes nothing if whoami is unavailable.
     async fn complete_scope(
         &mut self,
         gateway: &mut Gateway,
         wanted: &Scope,
         kept: Option<&Scope>,
+        capped: Option<&Scope>,
     ) -> Result<Option<String>> {
         let who = match remote_bridge::whoami(gateway).await {
             Ok(who) => who,
@@ -469,7 +482,7 @@ impl Session {
         };
         let role = who.choose_role(Some(self.role))?;
         let mut scope = who.resolve(role, wanted, kept)?;
-        scope.settle_cap(wanted, kept);
+        scope.settle_cap(wanted, capped);
         self.available_context = Some(who.choices());
         // The gateway lists actions per scope, so a newly selected scope needs its own manifest.
         if scope.cookie(self.role)? != self.scope.cookie(self.role)?
@@ -647,6 +660,7 @@ impl Session {
         let refresh = Refresh {
             role: self.role,
             wanted: scope.without_access(),
+            capped: Some(scope.clone()),
             saved: Some(scope),
             context: self.available_context.clone(),
             ask_whoami: true,
@@ -699,7 +713,7 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
     let mut sign_in_error = None;
     if signs_in && snapshot.is_empty() {
         match bootstrap(&snapshot).await {
-            Ok(()) => snapshot = Snapshot::read()?,
+            Ok(synced) => snapshot = synced,
             Err(error) if name == "gearup.status" => sign_in_error = Some(failure(error)),
             Err(error) => return Err(error),
         }
@@ -727,6 +741,7 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
                 role: session.role,
                 wanted: session.scope.without_access(),
                 saved: Some(session.scope.clone()),
+                capped: Some(session.scope.clone()),
                 context: session.available_context.clone(),
                 ask_whoami: false,
             };

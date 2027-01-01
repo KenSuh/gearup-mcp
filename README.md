@@ -57,7 +57,8 @@ cargo run --locked -p gearup-mcp-cli -- logout
 - A token is renewed within 60 seconds of its end, or once after a `401`. If the server refuses, the command fails with `LOGIN_REQUIRED`. If the server cannot be reached or has a fault, the login is kept and the error says so (`NETWORK_ERROR`, `HTTP_503`).
 - If the account has several roles and no default, `login` keeps the login and fails with `ROLE_SELECTION_REQUIRED`. Then run `sync --role <role>`. It uses the server of the login, including its path.
 - If only the sync after a sign-in fails, the answer has `loggedIn: true`. It is `false` if the server turns the new login itself down.
-- A new login replaces the session. The role, scope, cached choices and manifest of the previous account are deleted before the new tokens are stored. Only the origin that `GEARUP_TOKEN` is pinned to stays. An access cap returns if that sign-in syncs the same company. A command that is under way keeps the login it started with for all its requests, and then fails with `SESSION_CHANGED` instead of saving.
+- A new login replaces the session. The role, scope, cached choices and manifest of the previous account are deleted before the new tokens are stored. Only the origin that `GEARUP_TOKEN` is pinned to stays. An access cap returns if that sign-in syncs the same company. A command that is under way keeps the login it started with for all its requests, and then fails with `SESSION_CHANGED` instead of saving. If it was the first use and had no session yet, it fails with `LOGIN_CHANGED`.
+- A session belongs to the login it was synced with. Session files at other paths can share the login through `GEARUP_CREDENTIALS_FILE` or the same folder. After a new login or a `logout` they count as no session until the next `sync`. The same holds for a session that was synced with `GEARUP_TOKEN` and is then used without it.
 - `logout` deletes the local files. It does not revoke the tokens on the server.
 
 ## Roles and Scopes

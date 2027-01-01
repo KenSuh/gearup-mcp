@@ -295,13 +295,23 @@ fn read(socket: &TcpStream) -> Option<Request> {
 }
 
 struct Cli {
-    dir: TempDir,
+    dir: Arc<TempDir>,
+    session: &'static str,
 }
 
 impl Cli {
     fn new() -> Self {
         Self {
-            dir: tempdir().unwrap(),
+            dir: Arc::new(tempdir().unwrap()),
+            session: "session.json",
+        }
+    }
+
+    /// The same login with a session file of its own.
+    fn sibling(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            session: "sibling.json",
         }
     }
 
@@ -311,7 +321,7 @@ impl Cli {
     }
 
     fn session_path(&self) -> PathBuf {
-        self.home().join("session.json")
+        self.home().join(self.session)
     }
 
     fn credentials_path(&self) -> PathBuf {
@@ -1353,8 +1363,256 @@ fn a_login_during_a_command_does_not_mix_two_accounts() {
     assert!(!mock.sent(OTHER_TOKEN));
 }
 
+/// An action without a scope of its own, so that a sync has a reason to look the company up.
+fn any_action() -> Value {
+    json!([{"role":"demand","id":"demand.note.list","domain":"note","title":"List",
+        "description":"List","companySwitchRequired":false,"delegatedWorkspaceRequired":false,
+        "mutationRisk":"read","byoAgentPhase":"context_fetch","editorKind":null,
+        "interactiveOp":null,"apiRoute":"GET /api/mcp/demand/notes","binding":"gateway_contract",
+        "localEngineCapability":null,"inputSchema":{"type":"object"},
+        "outputSchema":{"type":"object"}}])
+}
+
+/// Guard of V421CLI-C1: several session files share one login, and a sign-in only replaces the one
+/// it runs with. The others were made for the account before and have to count as no session.
+#[test]
+fn a_sibling_session_never_outlives_its_login() {
+    let mock = Mock::new();
+    mock.set(|gateway| gateway.actions = any_action());
+    let cli = Cli::new();
+    cli.signed_in(&mock);
+    let sibling = cli.sibling();
+    assert_eq!(
+        sibling.run(&["sync", "--role", "demand"], 0)["company"],
+        "101"
+    );
+    let first_login = cli.credentials()["loginId"].clone();
+    for saved in [&cli, &sibling] {
+        assert_eq!(json_file(&saved.session_path())["loginId"], first_login);
+    }
+    // New tokens for the same login change nothing.
+    cli.edit_credentials("expiresAtEpochSecs", json!(EXPIRED));
+    sibling.run(&["whoami"], 0);
+    assert_eq!(mock.count(TOKEN), 1);
+    assert_eq!(cli.credentials()["loginId"], first_login);
+    assert_eq!(sibling.run(&["status"], 0)["company"], "101");
+
+    let old = fs::read(sibling.session_path()).unwrap();
+    mock.set(|gateway| {
+        gateway.roles[0]["activeScopeId"] = json!("202");
+        gateway.roles[0]["companies"][0]["tenantId"] = json!("202");
+    });
+    cli.signed_in(&mock);
+    let login = cli.credentials()["loginId"].clone();
+    assert_ne!(login, first_login);
+    let manifest_file = cli.dir.path().join("manifest.json");
+    fs::write(
+        &manifest_file,
+        manifest("demand", &any_action()).to_string(),
+    )
+    .unwrap();
+    let import = [
+        "sync",
+        "--role",
+        "demand",
+        "--manifest-file",
+        manifest_file.to_str().unwrap(),
+    ];
+
+    // The command, how it ends, and the company that is active after it.
+    type Case<'a> = (&'a [&'a str], Value, Value);
+    let (none, other) = (Value::Null, json!("202"));
+    let cases: [Case; 9] = [
+        (&["status"], none.clone(), none.clone()),
+        (&["whoami"], none.clone(), none.clone()),
+        (
+            &["taxonomy", "list", "x"],
+            json!("SYNC_REQUIRED"),
+            none.clone(),
+        ),
+        (&["watch"], json!("SYNC_REQUIRED"), none.clone()),
+        (&import, none.clone(), none.clone()),
+        (&["sync", "--role", "demand"], none.clone(), other.clone()),
+        (&["sync"], none.clone(), other.clone()),
+        (&["switch", "--role", "demand"], none.clone(), other.clone()),
+        (&["remote", "info"], none.clone(), other.clone()),
+    ];
+    let never_mixed = |what: &str| {
+        let gateway = mock.gateway.lock().unwrap();
+        for request in &gateway.log {
+            let headers = &request.headers;
+            assert!(!headers.contains("x-gearup-active-tenant: 101"), "{what}");
+            assert!(!headers.contains("gearup_active_tenant=101"), "{what}");
+        }
+    };
+    for (args, error, company) in cases {
+        fs::write(sibling.session_path(), &old).unwrap();
+        mock.forget();
+        let value = sibling.run(args, i32::from(!error.is_null()));
+        assert_eq!(value["error"], error, "{args:?}");
+        assert!(value["active"].is_null(), "{args:?}");
+        never_mixed(&format!("{args:?}"));
+        assert_eq!(sibling.run(&["status"], 0)["company"], company, "{args:?}");
+        if !company.is_null() {
+            assert_eq!(json_file(&sibling.session_path())["loginId"], login);
+        }
+    }
+    // An agent gets a session of the new login. A server that is pinned to a role has to be synced.
+    fs::write(sibling.session_path(), &old).unwrap();
+    mock.forget();
+    let status = sibling.mcp(&[("gearup.status", json!({}))]);
+    assert_eq!(status[0]["company"], "202", "{}", status[0]);
+    never_mixed("gearup.status");
+
+    // After a logout there is no login that the session could belong to.
+    cli.run(&["logout"], 0);
+    assert_eq!(sibling.run(&["status"], 0)["company"], Value::Null);
+}
+
+/// Part of V421CLI-C1. A session of GEARUP_TOKEN belongs to no login, so a login never uses its
+/// company. The origin it is pinned to still binds the variable.
+#[test]
+fn a_session_of_the_environment_token_is_not_used_by_a_login() {
+    let mock = Mock::new();
+    mock.set(|gateway| gateway.actions = any_action());
+    let cli = Cli::new();
+    cli.signed_in(&mock);
+    let sibling = cli.sibling();
+    let with_token = |args: &[&str], origin: Option<&str>, code| {
+        let mut cmd = sibling.command();
+        cmd.env("GEARUP_TOKEN", "access-secret-1").args(args);
+        if let Some(origin) = origin {
+            cmd.env("GEARUP_TOKEN_ORIGIN", origin);
+        }
+        finish(&mut cmd, code)
+    };
+    let sync = ["sync", "--server", &mock.url, "--role", "demand"];
+    with_token(&sync, Some(&mock.url), 0);
+    assert!(json_file(&sibling.session_path())["loginId"].is_null());
+    assert_eq!(with_token(&["status"], None, 0)["company"], "101");
+    assert_eq!(sibling.run(&["status"], 0)["company"], Value::Null);
+    mock.forget();
+    assert_eq!(taxonomy(&sibling, 1)["error"], "SYNC_REQUIRED");
+    assert!(mock.lines().is_empty());
+
+    sibling.run(&["sync", "--role", "demand"], 0);
+    let saved = json_file(&sibling.session_path());
+    assert_eq!(saved["tokenOrigin"], mock.url);
+    assert_eq!(saved["loginId"], cli.credentials()["loginId"]);
+    // Another sign-in leaves the pin in this file too.
+    cli.signed_in(&mock);
+    let elsewhere = Mock::new();
+    let sync = ["sync", "--server", &elsewhere.url, "--role", "demand"];
+    let error = with_token(&sync, None, 1);
+    assert_eq!(error["error"], "TOKEN_ORIGIN_MISMATCH");
+    assert!(elsewhere.lines().is_empty());
+}
+
+/// Guard of V421CLI-C1: another account signs in, with a session of its own, while the first use of
+/// a command or an agent is still signing in. The command belongs to the login it started with, so
+/// it neither goes on as the other account nor touches its files.
+#[test]
+fn a_first_use_never_adopts_another_login() {
+    /// Puts `session` and a changed login in place, as the sign-in of another process does.
+    fn replaces(cli: &Cli, session: &Value, login: Value) -> Act {
+        let (path, credentials) = (cli.session_path(), cli.credentials_path());
+        let mut session = session.clone();
+        session["loginId"] = login["loginId"].clone();
+        Box::new(move || {
+            fs::write(&credentials, login.to_string()).unwrap();
+            fs::write(&path, session.to_string()).unwrap();
+        })
+    }
+    type Use = (&'static str, fn(&Cli) -> Value);
+    let uses: [Use; 4] = [
+        ("remote info", |cli| {
+            let out = cli.command().args(["remote", "info", "--json"]).output();
+            serde_json::from_slice(&out.unwrap().stdout).unwrap()
+        }),
+        ("gearup.status", |cli| {
+            let status = cli.mcp(&[("gearup.status", json!({}))]).remove(0);
+            assert!(status["company"].is_null() && status["role"].is_null());
+            status["syncError"].clone()
+        }),
+        ("gearup.discover_actions", |cli| {
+            cli.mcp(&[("gearup.discover_actions", json!({}))]).remove(0)
+        }),
+        ("gearup.sync", |cli| {
+            cli.mcp(&[("gearup.sync", json!({}))]).remove(0)
+        }),
+    ];
+    // When the other login arrives, whether the first token is still good, and the requests.
+    let times: [(&str, bool, &[&str]); 3] = [
+        (WHOAMI, true, &[WHOAMI, MANIFEST]),
+        (MANIFEST, true, &[WHOAMI, MANIFEST]),
+        (WHOAMI, false, &[WHOAMI]),
+    ];
+    for (what, first_use) in uses {
+        for (at, valid, lines) in times {
+            let mock = Mock::new();
+            let cli = Cli::new();
+            cli.signed_in(&mock);
+            let mut session = json_file(&cli.session_path());
+            session["scope"]["company"] = json!("202");
+            fs::remove_file(cli.session_path()).unwrap();
+            if !valid {
+                cli.edit_credentials("accessToken", json!("stale-secret-0"));
+            }
+            let mut login = cli.credentials();
+            login["loginId"] = json!("another-login");
+            login["accessToken"] = json!(OTHER_TOKEN);
+            let act = replaces(&cli, &session, login.clone());
+            mock.set(|gateway| gateway.meanwhile = Some((at, act)));
+
+            let value = first_use(&cli);
+            assert_eq!(value["error"], "LOGIN_CHANGED", "{what} at {at}: {value}");
+            assert_eq!(mock.lines(), lines, "{what} at {at}");
+            assert!(!mock.sent(OTHER_TOKEN), "{what} at {at}");
+            assert_eq!(cli.credentials(), login);
+            let kept = json_file(&cli.session_path());
+            assert_eq!(kept["loginId"], "another-login");
+            assert_eq!(kept["scope"]["company"], "202");
+        }
+        // A session that another process made with the same login is used.
+        let mock = Mock::new();
+        let cli = Cli::new();
+        cli.signed_in(&mock);
+        let session = json_file(&cli.session_path());
+        fs::remove_file(cli.session_path()).unwrap();
+        let act = replaces(&cli, &session, cli.credentials());
+        mock.set(|gateway| gateway.meanwhile = Some((WHOAMI, act)));
+        if what == "gearup.status" {
+            let status = cli.mcp(&[(what, json!({}))]);
+            assert_eq!(status[0]["company"], "101", "{}", status[0]);
+        } else {
+            assert_eq!(first_use(&cli)["error"], Value::Null, "{what}");
+        }
+    }
+}
+
+/// Part of V421CLI-C1: another login right after the tokens of this one are stored. The sync that
+/// follows is still for the account that signed in here.
+#[test]
+fn a_login_syncs_its_own_account_only() {
+    let mock = Mock::new();
+    let cli = Cli::new();
+    let login = cli.login(&mock, &[]);
+    // A request that is never finished keeps the callback server, and so the command, waiting.
+    let port = Url::parse(&login.asked()["redirect_uri"]).unwrap().port();
+    let mut unfinished = TcpStream::connect(("127.0.0.1", port.unwrap())).unwrap();
+    write!(unfinished, "GET /callback HTTP/1.1\r\nHost:").unwrap();
+    let login = login.approve(&mock);
+    another_account_signs_in(&cli)();
+    let value = login.finish(1);
+    assert_eq!(value["error"], "SESSION_CHANGED");
+    assert_eq!(mock.lines(), [METADATA, TOKEN, WHOAMI, MANIFEST]);
+    assert!(!mock.sent(OTHER_TOKEN));
+    assert!(!cli.session_path().exists());
+    assert_eq!(cli.credentials()["loginId"], "another-login");
+}
+
 /// The narrower access a user set is no leftover of an account: signing in again keeps it on a
-/// company that the account still has.
+/// company that the account still has, in every session file.
 #[test]
 fn signing_in_again_keeps_the_access_cap() {
     let mock = Mock::new();
@@ -1369,9 +1627,19 @@ fn signing_in_again_keeps_the_access_cap() {
         "--demand-access",
         "delegate",
     ];
+    mock.set(|gateway| gateway.actions = any_action());
+    let sibling = cli.sibling();
     cli.run(&capped, 0);
+    sibling.run(&capped, 0);
     cli.signed_in(&mock);
     assert_eq!(cli.run(&["status"], 0)["demandAccess"], "delegate");
+    let old = fs::read(sibling.session_path()).unwrap();
+    for sync in [&["sync", "--role", "demand"][..], &["sync"]] {
+        fs::write(sibling.session_path(), &old).unwrap();
+        let value = sibling.run(sync, 0);
+        assert_eq!(value["company"], "101", "{sync:?}");
+        assert_eq!(value["demandAccess"], "delegate", "{sync:?}");
+    }
 }
 
 /// Guard of V421CLI-C2. Only an answer with the state of this login may say that it was refused.

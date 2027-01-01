@@ -4,7 +4,7 @@ use crate::{
     credentials::{self, Credentials},
     failure, registry_sync, remote_app,
     remote_bridge::{body, client, origin_of, server_url, url},
-    session::{self, Role, Snapshot},
+    session::{self, Role, SignIn},
 };
 use axum::{
     Router,
@@ -319,8 +319,8 @@ async fn callback(State(expected): State<Arc<Expected>>, RawQuery(query): RawQue
     }
 }
 
-/// Lets the user sign in with the browser and stores the tokens. Returns the session they replaced.
-async fn authorize(server: &str, open_browser: bool, wait: Duration) -> Result<Snapshot> {
+/// Lets the user sign in with the browser and stores the tokens.
+async fn authorize(server: &str, open_browser: bool, wait: Duration) -> Result<SignIn> {
     credentials::prepare()?;
     session::prepare()?;
     let metadata = Metadata::discover(server).await?;
@@ -385,7 +385,7 @@ async fn exchange(
     code: &str,
     redirect_uri: &str,
     verifier: &str,
-) -> Result<Snapshot> {
+) -> Result<SignIn> {
     let grant = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -416,8 +416,8 @@ pub(crate) async fn login(server: &str, options: LoginOptions) -> Result<Value> 
         return Err("TOKEN_ENV_CONFLICT".into());
     }
     let server = server_url(server)?;
-    let previous = authorize(&server, options.open_browser, options.wait).await?;
-    let mut value = registry_sync::sign_in(&server, options.role, &previous)
+    let sign_in = authorize(&server, options.open_browser, options.wait).await?;
+    let mut value = registry_sync::sign_in(&server, options.role, &sign_in)
         .await
         .unwrap_or_else(failure);
     let refused = matches!(

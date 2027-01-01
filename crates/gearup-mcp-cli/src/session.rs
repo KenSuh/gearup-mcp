@@ -216,6 +216,10 @@ pub struct Session {
     pub server: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_origin: Option<String>,
+    /// The stored login that this was synced with. None if GEARUP_TOKEN or no login was used.
+    /// Saving sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_id: Option<String>,
     pub role: Role,
     pub scope: Scope,
     pub manifest: Manifest,
@@ -294,10 +298,18 @@ struct Pin {
     token_origin: String,
 }
 
-/// Stores another login through `store` and returns what was there before. The role, scope, choices
+/// The files before and after a sign-in.
+pub(crate) struct SignIn {
+    pub(crate) previous: Snapshot,
+    /// Read before anybody else could sign in, so it always has the login that was just stored.
+    pub(crate) current: Snapshot,
+}
+
+/// Stores another login through `store`, which holds the lock of the credentials. The role, scope, choices
 /// and manifest belong to the previous account, so they go first and never meet the new login. The
-/// lock puts every other save before or after both steps.
-pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<Snapshot> {
+/// lock puts every other save before or after both steps. Other session files that share the login
+/// are not known here. `Snapshot::session` turns them down.
+pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<SignIn> {
     let path = prepare()?;
     let _held = lock(&path)?;
     let previous = Snapshot::read()?;
@@ -306,7 +318,8 @@ pub(crate) fn replace_login(store: impl FnOnce() -> Result<()>) -> Result<Snapsh
         None => delete(&path)?,
     }
     store()?;
-    Ok(previous)
+    let current = Snapshot::read()?;
+    Ok(SignIn { previous, current })
 }
 
 /// The session file and the sign-in at one moment. All requests of an operation use this sign-in,
@@ -322,9 +335,14 @@ fn login_id(login: &Stored) -> Option<&str> {
     Some(&login.as_ref().ok()?.as_ref()?.login_id)
 }
 
+/// Whether GEARUP_TOKEN takes the place of the stored login.
+fn token_in_environment() -> bool {
+    env::var_os("GEARUP_TOKEN").is_some()
+}
+
 impl PartialEq for Snapshot {
     fn eq(&self, other: &Self) -> bool {
-        self.file == other.file && login_id(&self.login) == login_id(&other.login)
+        self.file == other.file && self.same_login(other)
     }
 }
 
@@ -371,7 +389,7 @@ impl Snapshot {
 
     /// The server of the stored login. GEARUP_TOKEN replaces the login, so then there is none.
     pub(crate) fn login_server(&self) -> Result<Option<String>> {
-        if env::var_os("GEARUP_TOKEN").is_some() {
+        if token_in_environment() {
             return Ok(None);
         }
         let login = self.login.as_ref().map_err(|reason| *reason)?;
@@ -385,22 +403,46 @@ impl Snapshot {
         }
     }
 
-    /// Whether nothing is synced. A file that is damaged does not count as nothing.
+    /// Whether nothing is synced for this login. A file that is damaged does not count as nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.file == SessionFile::Missing || self.pin().is_some()
+        matches!(self.session(None), Ok(None))
     }
 
+    /// Whether both snapshots have the same sign-in. New tokens do not make it another one.
+    pub(crate) fn same_login(&self, other: &Self) -> bool {
+        login_id(&self.login) == login_id(&other.login)
+    }
+
+    /// The session to work with. One that was synced with another sign-in counts as none, because
+    /// its scope, choices and manifest belong to that account.
     pub(crate) fn session(&self, role: Option<Role>) -> Result<Option<Session>> {
-        if self.is_empty() {
+        let Some(session) = self.any_session()? else {
+            return Ok(None);
+        };
+        let token = token_in_environment();
+        if !token {
+            self.login.as_ref().map_err(|reason| *reason)?;
+        }
+        let without_login = token && session.login_id.is_none();
+        if !without_login && session.login_id.as_deref() != login_id(&self.login) {
+            return Ok(None);
+        }
+        if role.is_some_and(|r| r != session.role) {
+            return Err("CROSS_ROLE_FORBIDDEN".into());
+        }
+        Ok(Some(session))
+    }
+
+    /// The session in the file, whichever sign-in it belongs to. Only the pin of GEARUP_TOKEN and
+    /// the access cap may be taken from it directly.
+    fn any_session(&self) -> Result<Option<Session>> {
+        if self.file == SessionFile::Missing || self.pin().is_some() {
             return Ok(None);
         }
         let SessionFile::Bytes(bytes) = &self.file else {
             return Err("SESSION_UNAVAILABLE".into());
         };
         let mut session: Session = serde_json::from_slice(bytes).map_err(|_| "INVALID_SESSION")?;
-        if role.is_some_and(|r| r != session.role) {
-            return Err("CROSS_ROLE_FORBIDDEN".into());
-        }
         session.manifest.check(session.role)?;
         session.scope.cookie(session.role)?;
         crate::remote_bridge::server_url(&session.server)?;
@@ -414,10 +456,18 @@ impl Snapshot {
         (session.server == server && session.role == role).then_some(session)
     }
 
+    /// The scope whose access cap still holds on its company, even after another sign-in. A cap only
+    /// narrows, so `Scope::settle_cap` may compare it, but nothing else may use this scope.
+    pub(crate) fn capped_scope(&self, server: &str, role: Role) -> Option<Scope> {
+        let session = self.any_session().ok().flatten()?;
+        (session.server == server && session.role == role).then_some(session.scope)
+    }
+
+    /// The origin that GEARUP_TOKEN is pinned to. It belongs to no sign-in, so it outlasts them.
     pub(crate) fn saved_origin(&self) -> Option<String> {
         match self.pin() {
             Some(pin) => Some(pin.token_origin),
-            None => self.session(None).ok().flatten()?.token_origin,
+            None => self.any_session().ok().flatten()?.token_origin,
         }
     }
 }
@@ -475,12 +525,20 @@ impl Session {
             if let Some(saved) = &saved {
                 self.scope = wanted.clone().inherit(&saved.scope);
             }
-            self.scope
-                .settle_cap(&wanted, saved.as_ref().map(|s| &s.scope));
+            self.scope.settle_cap(
+                &wanted,
+                current.capped_scope(&self.server, self.role).as_ref(),
+            );
             // The cached grants tell an access the gateway lowered from a cap the user set.
             self.available_context = saved.and_then(|s| s.available_context);
             crate::remote_bridge::pinned_token(&self.server, self.token_origin.as_deref())?;
         }
+        // A sign-in with another session file does not wait for this lock. If one comes in now, this
+        // names the login before it and is turned down when it is read.
+        self.login_id = match token_in_environment() {
+            true => None,
+            false => login_id(&current.login).map(str::to_owned),
+        };
         replace(&path, self)
     }
 }

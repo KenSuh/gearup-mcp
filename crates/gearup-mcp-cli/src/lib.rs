@@ -90,6 +90,9 @@ pub fn failure(error: impl Into<Error>) -> Value {
             "Re-authenticate and set GEARUP_TOKEN_ORIGIN to the gateway origin"
         }
         "LOGIN_REQUIRED" => "The stored login has ended. Run 'gearup login --server <url>' again",
+        "LOGIN_CHANGED" => {
+            "Somebody signed in while this command was starting, so it stopped. Run it again to use the new login"
+        }
         "LOGIN_DENIED" => "The sign-in was cancelled or refused in the browser",
         "LOGIN_TIMEOUT" => "Nobody signed in in time. Run 'gearup login' again",
         "LOGIN_ORIGIN_MISMATCH" => {
