@@ -359,6 +359,13 @@ impl PartialEq for Snapshot {
     }
 }
 
+// Lets a test change the files between one read and the next.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(PartialEq)]
 enum SessionFile {
     Missing,
@@ -375,7 +382,19 @@ enum SessionFile {
 
 impl Snapshot {
     pub(crate) fn read() -> Result<Self> {
-        Self::read_from(SessionFile::read, Credentials::load)
+        let snapshot = Self::read_from(SessionFile::read, Credentials::load);
+        #[cfg(test)]
+        AFTER_READ.with_borrow_mut(|after| {
+            if let Some(after) = after {
+                after();
+            }
+        });
+        snapshot
+    }
+
+    /// The stored login, or why it cannot be used.
+    pub(crate) fn login(&self) -> &Stored {
+        &self.login
     }
 
     /// Another sign-in replaces both files one after the other. If it did so between these reads,

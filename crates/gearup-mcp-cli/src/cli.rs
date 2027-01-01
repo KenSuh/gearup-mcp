@@ -3,7 +3,7 @@ use crate::{
     local_engines::TOOLS,
     mcp_server,
     oauth::{self, LoginOptions},
-    registry_sync::{Caller, execute, switch_context, sync, whoami},
+    registry_sync::{Caller, execute, execute_with, switch_context, sync, whoami},
     remote_app, remote_bridge,
     session::{Role, Scope, Snapshot, SwitchTarget},
 };
@@ -108,10 +108,10 @@ fn command() -> Command {
                                 .help("Explicit approval for an irreversible action"),
                         )
                         .arg(option("attach").action(ArgAction::Append).value_name("DOT.PATH=FILE").help(
-                            "Put a local file of up to 6 MiB into the input. Can be repeated. Relative to GEARUP_FILE_ROOT if that is set",
+                            "Put a local file of up to 5 MiB into the input. Can be repeated. No link may be in its path. Relative to GEARUP_FILE_ROOT if that is set",
                         ))
                         .arg(option("out").value_name("FILE").help(
-                            "Verify the file in the answer and save it here. Relative to GEARUP_FILE_ROOT if that is set",
+                            "Verify the file in the answer and save it here. No link may be in its path. Relative to GEARUP_FILE_ROOT if that is set",
                         )),
                 ),
         )
@@ -331,9 +331,10 @@ async fn one(name: &str, m: &ArgMatches) -> Result<Value> {
         }
     };
     if tool == "editor.open" && args.get_flag("open") {
-        // Read first: the answer has to fit the server that the request went to.
-        let session = Snapshot::read()?.session(None)?.ok_or("SYNC_REQUIRED")?;
-        let editor = execute(&tool, data, Caller::Cli).await?;
+        // The answer has to fit the server that the request went to, so both use this snapshot.
+        let snapshot = Snapshot::read()?;
+        let session = snapshot.session(None)?.ok_or("SYNC_REQUIRED")?;
+        let editor = execute_with(&tool, data, Caller::Cli, snapshot).await?;
         return remote_app::open_editor_page(&session.server, editor).await;
     }
     execute(&tool, data, Caller::Cli).await
@@ -481,4 +482,181 @@ pub async fn main() -> ExitCode {
 #[test]
 fn clap_contract() {
     command().debug_assert();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::session::AFTER_READ;
+    use sha2::{Digest, Sha256};
+    use std::{
+        env, fs,
+        io::{BufReader, Read},
+        net::TcpListener,
+        path::Path,
+        sync::mpsc::{Receiver, channel},
+    };
+
+    /// A gateway that answers every request and tells its head and body.
+    fn gateway() -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = channel();
+        let page = format!("{origin}/editor");
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut text = String::new();
+                while !text.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut text).unwrap(), 0);
+                }
+                text.make_ascii_lowercase();
+                let length = text
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "));
+                let mut body = vec![0; length.map_or(0, |n| n.parse().unwrap())];
+                reader.read_exact(&mut body).unwrap();
+                let answer = if text.starts_with("get /api/mcp/whoami ") {
+                    json!({"sub":"s","kcpVerified":true,"defaultRole":null,
+                        "roleSelectionRequired":false,
+                        "roles":[{"role":"demand","companies":[]}]})
+                } else {
+                    json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"sessionUrl":page}}})
+                }
+                .to_string();
+                text.push_str(std::str::from_utf8(&body).unwrap());
+                tx.send(text).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+        (origin, rx)
+    }
+
+    /// Signs `account` in: its login, and a session whose action takes a file with or without a
+    /// digest.
+    fn sign_in(dir: &Path, account: &str, server: &str, digest: bool) {
+        let action = |id: &str, editor: Value, op: Value| {
+            json!({"role":"demand","id":id,"domain":"studio","title":"t","description":"d",
+                "companySwitchRequired":false,"delegatedWorkspaceRequired":false,
+                "mutationRisk":"low","byoAgentPhase":"deterministic_infra","editorKind":editor,
+                "interactiveOp":op,"apiRoute":"POST /api/mcp/studio","binding":"gateway_contract",
+                "localEngineCapability":null,"outputSchema":{},
+                "inputSchema":{"properties":{"file":{
+                    "properties":{"fileName":{},"mimeType":{},"contentBase64":{},"sha256":digest},
+                    "additionalProperties":false}}}})
+        };
+        let document = json!({"role":"demand",
+            "byoAgentPhases":["context_fetch","agent_local","validate_save"],
+            "actions":[action("demand.studio.send", Value::Null, Value::Null),
+                action("demand.editor.freecut.open", json!("freecut"), json!("open"))]});
+        let sha256 = format!("{:x}", Sha256::digest(document.to_string()));
+        let session = json!({"server":server,"loginId":account,"role":"demand","scope":{},
+            "manifest":{"sha256":sha256,"document":document}});
+        let login = json!({"loginId":account,"server":server,"origin":server,
+            "tokenEndpoint":format!("{server}/token"),"clientId":"c",
+            "accessToken":format!("token-of-{account}"),"expiresAtEpochSecs":32_503_680_000_u64});
+        for (name, content) in [("session.json", session), ("credentials.json", login)] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(name);
+            fs::write(&path, content.to_string()).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// Another account signs in at another server right after the command has read the files. What
+    /// the command does then still has to belong to the first account as a whole. The variables are
+    /// those of the process, so the test runs itself again.
+    #[test]
+    fn a_command_reads_the_sign_in_only_once() {
+        const NAME: &str = "cli::tests::a_command_reads_the_sign_in_only_once";
+        let Some(dir) = env::var_os("GEARUP_TEST_SNAPSHOT").map(PathBuf::from) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("GEARUP_TEST_SNAPSHOT", &dir)
+                .env("GEARUP_SESSION_FILE", dir.join("session.json"))
+                // No browser is found here, so opening one fails after the address was accepted.
+                .env("PATH", &dir)
+                .env_remove("GEARUP_CREDENTIALS_FILE")
+                .env_remove("GEARUP_FILE_ROOT")
+                .env_remove("GEARUP_SERVER")
+                .env_remove("GEARUP_TOKEN")
+                .env_remove("GEARUP_TOKEN_ORIGIN")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && told.contains("1 passed"),
+                "{told}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let (first, asked) = gateway();
+        let (second, wrongly_asked) = gateway();
+        fs::write(dir.join("memo.txt"), "memo").unwrap();
+        let attachment = format!("file={}", dir.join("memo.txt").display());
+        let out = dir.join("out").display().to_string();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run = |args: &[&str]| {
+            sign_in(&dir, "first", &first, false);
+            let (reads, read) = channel();
+            let (to, server) = (dir.clone(), second.clone());
+            AFTER_READ.set(Some(Box::new(move || {
+                sign_in(&to, "second", &server, true);
+                reads.send(()).unwrap();
+            })));
+            let matches = command().try_get_matches_from([&["gearup"], args].concat());
+            let matches = matches.unwrap();
+            let (name, args) = matches.subcommand().unwrap();
+            let result = runtime.block_on(one(name, args)).unwrap_or_else(failure);
+            AFTER_READ.set(None);
+            assert_eq!(read.iter().count(), 1, "{result}");
+            let request = asked.try_recv().expect("the first server is asked");
+            assert!(request.contains("authorization: bearer token-of-first"));
+            assert!(asked.try_recv().is_err() && wrongly_asked.try_recv().is_err());
+            (result, request)
+        };
+
+        let action = ["actions", "run", "demand.studio.send", "--input-json", "{}"];
+        let (result, request) =
+            run(&[&action[..], &["--attach", &attachment, "--out", &out]].concat());
+        // The schema of the first account allows no digest.
+        assert!(request.contains("memo.txt") && !request.contains("sha256"));
+        assert_eq!(result["error"], "NO_FILE_IN_RESPONSE");
+
+        let editor = [
+            "editor",
+            "open",
+            "--kind",
+            "freecut",
+            "--resource-id",
+            "4",
+            "--open",
+        ];
+        assert_eq!(run(&editor).0["error"], "BROWSER_OPEN_FAILED");
+
+        let (report, _) = run(&["doctor"]);
+        let check = |id: &str| {
+            let checks = report["checks"].as_array().unwrap();
+            checks.iter().find(|c| c["id"] == id).unwrap().clone()
+        };
+        for id in ["credentials", "token", "session", "remote"] {
+            assert_eq!(check(id)["status"], "pass", "{report}");
+        }
+        assert_eq!(check("token")["details"]["origin"], first);
+        assert_eq!(check("session")["details"]["server"], first);
+        assert_eq!(check("remote")["details"]["server"], first);
+        assert_eq!(check("remote")["details"]["activeRole"], "demand");
+    }
 }

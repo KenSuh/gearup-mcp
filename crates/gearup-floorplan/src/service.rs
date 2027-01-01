@@ -8,11 +8,19 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use resvg::usvg;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 pub const MAX_REQUEST_BYTES: usize = 48 * 1024 * 1024;
+
+/// Reads an optional number that is there. Together with `#[serde(default)]` only a missing field is
+/// `None`, and `null` is refused like anything else that is not a number.
+pub fn given_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error> {
+    f64::deserialize(deserializer).map(Some)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -38,9 +46,9 @@ enum Request {
     },
     VectorizeRaster {
         bytes_base64: String,
-        #[serde(rename = "widthMm")]
+        #[serde(rename = "widthMm", default, deserialize_with = "given_number")]
         width_mm: Option<f64>,
-        #[serde(rename = "depthMm")]
+        #[serde(rename = "depthMm", default, deserialize_with = "given_number")]
         depth_mm: Option<f64>,
     },
     RenderOverlaySvg(RenderRequest),
@@ -158,4 +166,43 @@ pub fn handle_json_request(input: &str) -> String {
         Err(e) => json!({"ok":false,"error":e.to_string()}),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An 8 x 6 pixel PNG with an L-shaped wall.
+    const L_SHAPE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAAAAADbboAnAAAAFklEQVR4nGP4DwUM/xkYMBkggMyAAgCcwx/hrEAcqgAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_size_is_two_numbers_or_absent() {
+        let vectorize = |mut request: Value| -> Value {
+            request["op"] = json!("vectorize_raster");
+            request["bytes_base64"] = json!(L_SHAPE);
+            serde_json::from_str(&handle_json_request(&request.to_string())).unwrap()
+        };
+        for (size, unit) in [
+            (json!({}), "px"),
+            (json!({"widthMm":8000,"depthMm":6000.5}), "mm"),
+        ] {
+            let reply = vectorize(size);
+            assert_eq!(reply["result"]["unit"], unit, "{reply}");
+        }
+        for size in [
+            json!({"widthMm":8000}),
+            json!({"depthMm":6000}),
+            json!({"widthMm":null}),
+            json!({"depthMm":null}),
+            json!({"widthMm":null,"depthMm":null}),
+            json!({"widthMm":8000,"depthMm":null}),
+            json!({"widthMm":null,"depthMm":6000}),
+            json!({"widthMm":"8000","depthMm":6000}),
+            json!({"widthMm":0,"depthMm":6000}),
+            json!({"widthMm":-1,"depthMm":6000}),
+        ] {
+            let reply = vectorize(size.clone());
+            assert_eq!(reply["ok"], false, "{size} {reply}");
+        }
+    }
 }

@@ -48,7 +48,7 @@ impl Manifest {
         let mut doc: Value = serde_json::from_slice(bytes).map_err(|_| "INVALID_MANIFEST")?;
         if !from_file
             && doc["jsonrpc"] == "2.0"
-            && let Some(error) = remote_bridge::rpc_error(&mut doc)
+            && let Some(error) = remote_bridge::rpc_error(&mut doc, None)
         {
             return Err(error);
         }
@@ -679,9 +679,9 @@ impl Session {
     }
 }
 
-/// The input schema of an action in the current session.
-pub(crate) fn input_schema(id: &str) -> Result<Value> {
-    let session = Snapshot::read()?.session(None)?.ok_or("SYNC_REQUIRED")?;
+/// The input schema of an action in the session of `snapshot`.
+pub(crate) fn input_schema(snapshot: &Snapshot, id: &str) -> Result<Value> {
+    let session = snapshot.session(None)?.ok_or("SYNC_REQUIRED")?;
     Ok(session.find(id)?["inputSchema"].clone())
 }
 
@@ -697,7 +697,8 @@ pub(crate) async fn forward(method: &str, params: Value, pinned: Option<Role>) -
     remote_bridge::rpc(&mut gateway, &session, method, params).await
 }
 
-pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Value> {
+/// Gives the arguments their usual names. Doing it twice changes nothing.
+fn rename_aliases(args: &mut Value) -> Result<()> {
     if let Some(map) = args.as_object_mut() {
         for (alias, key) in [
             ("user_approved", "userApproved"),
@@ -712,18 +713,34 @@ pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Valu
             }
         }
     }
+    Ok(())
+}
+
+pub async fn execute(name: &str, mut args: Value, caller: Caller) -> Result<Value> {
+    rename_aliases(&mut args)?;
     if let Some(tool) = local_engines::TOOLS.iter().find(|t| t.name == name) {
         if let Some(path) = args.as_object_mut().and_then(|m| m.remove("input")) {
-            let path =
-                local_engines::scoped_path(path.as_str().ok_or("INVALID_PATH")?, caller.is_mcp())?;
-            local_engines::input_file(tool, &mut args, &path)?;
+            let path = path.as_str().ok_or("INVALID_PATH")?;
+            let file = local_engines::open_input(path, caller.is_mcp())?;
+            local_engines::input_file(tool, &mut args, file)?;
         }
         return tokio::task::spawn_blocking(move || local_engines::run(tool, args))
             .await
             .map_err(|_| "ENGINE_FAILED")?;
     }
+    execute_with(name, args, caller, Snapshot::read()?).await
+}
+
+/// Runs an operation with the session and sign-in in `snapshot`. A command that needs them for
+/// something else as well passes the one it read, so both halves are about the same account.
+pub(crate) async fn execute_with(
+    name: &str,
+    mut args: Value,
+    caller: Caller,
+    mut snapshot: Snapshot,
+) -> Result<Value> {
+    rename_aliases(&mut args)?;
     let pinned = caller.pinned();
-    let mut snapshot = Snapshot::read()?;
     match name {
         "gearup.whoami" => return whoami_for_session(pinned, &snapshot).await,
         "gearup.switch_context" => {

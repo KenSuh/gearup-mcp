@@ -10,6 +10,7 @@ mod oauth;
 pub mod registry_sync;
 mod remote_app;
 pub mod remote_bridge;
+mod safe_file;
 pub mod session;
 pub mod whoami;
 
@@ -28,6 +29,20 @@ pub struct GatewayError {
     code: i64,
     message: String,
     data: Option<Value>,
+    /// The HTTP status of the answer to a JSON-RPC request, or of any answer that is not a success.
+    #[serde(skip)]
+    http_status: Option<u16>,
+}
+
+impl GatewayError {
+    /// Whether the gateway accepted the JSON-RPC request but has no such method. The same code with
+    /// any other HTTP status, such as 401, says nothing about the method.
+    fn lacks_method(&self) -> bool {
+        self.code == -32601
+            && self
+                .http_status
+                .is_some_and(|status| (200..300).contains(&status))
+    }
 }
 
 #[derive(Debug)]
@@ -77,7 +92,11 @@ impl From<&str> for Error {
 }
 
 pub fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = File::open(path).map_err(|_| "INPUT_OPEN_FAILED")?;
+    read_opened(File::open(path).map_err(|_| "INPUT_OPEN_FAILED")?, limit)
+}
+
+/// Reads a file that is already open, so what was checked is also what is read.
+pub(crate) fn read_opened(file: File, limit: usize) -> Result<Vec<u8>> {
     if !file
         .metadata()
         .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
@@ -115,16 +134,18 @@ pub fn failure(error: impl Into<Error>) -> Value {
         "SYNC_REQUIRED" => {
             "Nothing is synced for this login. Run 'gearup login --server <url>' or 'gearup sync --server <url>'"
         }
-        "OUTPUT_PATH_REFUSED" => "The output is a link, a folder or a device. Name a regular file",
+        "OUTPUT_PATH_REFUSED" => {
+            "The output is a folder or device, or a link is in its path. Name a regular file by its real path"
+        }
         "OUTPUT_DIRECTORY_MISSING" => "The folder of the output file does not exist",
         "FILE_SIZE_MISMATCH" | "FILE_SHA256_MISMATCH" => {
             "The file does not match its announced size or SHA-256. Nothing was saved"
         }
         "INVALID_ATTACHMENT" => "Write --attach as <dot.path>=<local-file>",
         "ATTACHMENT_REFUSED" => {
-            "The attachment is a link, a folder or a device. Name a regular file"
+            "The attachment is a folder or device, or a link is in its path. Name a regular file by its real path"
         }
-        "ATTACHMENT_TOO_LARGE" => "An attachment may have at most 6 MiB",
+        "ATTACHMENT_TOO_LARGE" => "An attachment may have at most 5 MiB",
         "ATTACHMENT_CONFLICT" => "The input already has a value at the path of the attachment",
         "EDITOR_ORIGIN_MISMATCH" => {
             "The server named an editor address on a different origin. Nothing was opened"
@@ -205,6 +226,7 @@ fn errors_display_their_code_and_keep_their_json() {
         code: -32001,
         message: "EDITOR_REVISION_CONFLICT".into(),
         data: None,
+        http_status: None,
     };
     let oauth = |code| Error::OAuth {
         reason: "LOGIN_DENIED",

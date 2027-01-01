@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result,
+    Error, GatewayError, Result,
     credentials::{Credentials, Stored},
     oauth,
     session::{Role, Scope, Session},
@@ -310,9 +310,12 @@ fn scoped(mut req: RequestBuilder, role: Role, scope: &Scope) -> Result<RequestB
     Ok(req)
 }
 
-pub(crate) fn rpc_error(rpc: &mut Value) -> Option<Error> {
+/// The error in a JSON-RPC answer. `http_status` is what the answer came with, if that matters.
+pub(crate) fn rpc_error(rpc: &mut Value, http_status: Option<u16>) -> Option<Error> {
     let error = rpc.get_mut("error")?.take();
-    serde_json::from_value(error).ok().map(Error::Gateway)
+    let mut error: Box<GatewayError> = serde_json::from_value(error).ok()?;
+    error.http_status = http_status;
+    Some(Error::Gateway(error))
 }
 
 async fn deliver(request: RequestBuilder) -> Result<Response> {
@@ -360,7 +363,7 @@ async fn send(request: RequestBuilder, auth: &mut Auth) -> Result<Response> {
         let status = res.status().as_u16();
         let bytes = body(res, ERROR_LIMIT).await?;
         if let Ok(mut rpc) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(error) = rpc_error(&mut rpc)
+            && let Some(error) = rpc_error(&mut rpc, Some(status))
         {
             return Err(error);
         }
@@ -517,6 +520,7 @@ pub(crate) async fn rpc(
             "jsonrpc":"2.0", "id":1, "method":method, "params":params
         }));
     let response = send(request, &mut gateway.auth).await?;
+    let status = response.status().as_u16();
     let mut rpc: Value = if is_sse(&response) {
         events(response, |v| Ok(v["id"] == 1))
             .await?
@@ -529,7 +533,7 @@ pub(crate) async fn rpc(
         return Err("INVALID_RPC".into());
     }
     if rpc.get("error").is_some() {
-        return Err(rpc_error(&mut rpc).unwrap_or_else(|| "INVALID_RPC".into()));
+        return Err(rpc_error(&mut rpc, Some(status)).unwrap_or_else(|| "INVALID_RPC".into()));
     }
     Ok(rpc.get_mut("result").ok_or("INVALID_RPC")?.take())
 }

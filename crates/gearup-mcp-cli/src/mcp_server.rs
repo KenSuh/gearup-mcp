@@ -74,6 +74,19 @@ const REMOTE_WRITE: Hints = Hints {
     ..SESSION
 };
 
+/// What a tool that only reads may do on its first call to a server without `--role`: sign in at the
+/// gateway and save the session. A pinned server never does that.
+fn reads(hints: Hints, pinned: Option<Role>) -> Hints {
+    match pinned {
+        Some(_) => hints,
+        None => Hints {
+            read_only: false,
+            open_world: true,
+            ..hints
+        },
+    }
+}
+
 /// The `PatchRequest` of gearup-ooxml.
 fn patch_request() -> Value {
     let variant = |kind: &str, fields: Value| {
@@ -229,13 +242,14 @@ fn about(name: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn tools() -> Vec<Tool> {
+/// The tools of a server that is `pinned` to a role, or follows the session.
+fn tools(pinned: Option<Role>) -> Vec<Tool> {
     let mut tools = vec![
         tool(
             "gearup.status",
             "Show session status",
             "Show the active role, company or lane, server, manifest SHA-256 and the local engines. Call this first to see whether the session is ready.",
-            LOCAL_READ,
+            reads(LOCAL_READ, pinned),
             "",
             &[],
         ),
@@ -267,7 +281,7 @@ fn tools() -> Vec<Tool> {
             "gearup.watch",
             "Wait for a change",
             "Wait up to 30 seconds for the next live reload event of the gateway, then return it.",
-            REMOTE_READ,
+            reads(REMOTE_READ, pinned),
             "",
             &[],
         ),
@@ -275,7 +289,7 @@ fn tools() -> Vec<Tool> {
             "gearup.discover_actions",
             "Find actions",
             "List the registered actions that this role and scope can run, with their input schemas and risk. Filter by domain, editorKind or a text query.",
-            LOCAL_READ,
+            reads(LOCAL_READ, pinned),
             "domain editorKind query",
             &[],
         ),
@@ -291,7 +305,7 @@ fn tools() -> Vec<Tool> {
             "gearup.remote_info",
             "Show the Remote installer",
             "Show the GearUp Remote installer for the current role (Host or Controller), its version, SHA-256 and launch page.",
-            REMOTE_READ,
+            reads(REMOTE_READ, pinned),
             "",
             &[],
         ),
@@ -307,7 +321,7 @@ fn tools() -> Vec<Tool> {
             "gearup.remote_launch_guide",
             "Show how to start Remote",
             "Show the launch page for the current role, whether the verified installer is present, and the next step. Opens and starts nothing.",
-            REMOTE_READ,
+            reads(REMOTE_READ, pinned),
             "outDir",
             &[],
         ),
@@ -315,7 +329,7 @@ fn tools() -> Vec<Tool> {
             "catalog.list_taxonomies",
             "List taxonomy codes",
             "List the current codes and profiles of one taxonomy kind. Use these codes in action inputs instead of guessing them.",
-            REMOTE_READ,
+            reads(REMOTE_READ, pinned),
             "kind",
             &["kind"],
         ),
@@ -331,7 +345,7 @@ fn tools() -> Vec<Tool> {
             "editor.inspect",
             "Inspect an editor",
             "Read the current state and revision of an editor's resource. Do this before editor.patch.",
-            REMOTE_READ,
+            reads(REMOTE_READ, pinned),
             "editorKind resourceId",
             &["editorKind", "resourceId"],
         ),
@@ -375,7 +389,11 @@ fn tools() -> Vec<Tool> {
 fn protocol_error(error: Error) -> ErrorData {
     let reason = match error {
         Error::Gateway(e) => {
-            let code = i32::try_from(e.code).map_or(ErrorCode::INTERNAL_ERROR, ErrorCode);
+            let code = match i32::try_from(e.code).map(ErrorCode) {
+                // Clients would take a refused sign-in for a method that does not exist.
+                Ok(ErrorCode::METHOD_NOT_FOUND) if !e.lacks_method() => ErrorCode::INTERNAL_ERROR,
+                code => code.unwrap_or(ErrorCode::INTERNAL_ERROR),
+            };
             return ErrorData::new(code, e.message, e.data);
         }
         ref error => error.to_string(),
@@ -387,6 +405,11 @@ fn protocol_error(error: Error) -> ErrorData {
     ErrorData::new(code, reason, Some(failure(error)))
 }
 
+fn parsed<T: DeserializeOwned>(result: Result<Value>) -> std::result::Result<T, ErrorData> {
+    serde_json::from_value(result.map_err(protocol_error)?)
+        .map_err(|_| protocol_error("INVALID_RPC".into()))
+}
+
 impl GearUp {
     /// Asks the gateway of the current session and returns its answer as it is.
     async fn proxy<T: DeserializeOwned>(
@@ -394,13 +417,12 @@ impl GearUp {
         method: &str,
         params: Value,
     ) -> std::result::Result<T, ErrorData> {
-        let result = forward(method, params, self.0).await;
-        serde_json::from_value(result.map_err(protocol_error)?)
-            .map_err(|_| protocol_error("INVALID_RPC".into()))
+        parsed(forward(method, params, self.0).await)
     }
 
     /// Like `proxy`, for a list. A gateway from before this method existed has nothing to list, which
-    /// must not look like a fault to clients that ask as soon as they connect.
+    /// must not look like a fault to clients that ask as soon as they connect. Every other error,
+    /// such as a refused token, stays one.
     async fn proxy_list<T: DeserializeOwned + Default>(
         &self,
         method: &str,
@@ -410,9 +432,9 @@ impl GearUp {
             Some(cursor) => json!({"cursor":cursor}),
             None => json!({}),
         };
-        match self.proxy(method, params).await {
-            Err(error) if error.code == ErrorCode::METHOD_NOT_FOUND => Ok(T::default()),
-            result => result,
+        match forward(method, params, self.0).await {
+            Err(Error::Gateway(error)) if error.lacks_method() => Ok(T::default()),
+            result => parsed(result),
         }
     }
 }
@@ -474,10 +496,10 @@ impl ServerHandler for GearUp {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(tools(self.0)))
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|t| t.name == name)
+        tools(self.0).into_iter().find(|t| t.name == name)
     }
     async fn call_tool(
         &self,
@@ -572,7 +594,7 @@ mod tests {
     use super::*;
 
     fn schema(name: &str) -> Value {
-        let tool = tools().into_iter().find(|t| t.name == name).unwrap();
+        let tool = tools(None).into_iter().find(|t| t.name == name).unwrap();
         json!(tool.input_schema)
     }
 
@@ -595,7 +617,7 @@ mod tests {
 
     #[test]
     fn every_tool_says_what_it_does() {
-        let tools = tools();
+        let tools = tools(None);
         assert_eq!(tools.len(), 29);
         for tool in &tools {
             let description = tool.description.as_deref().unwrap();
@@ -616,22 +638,51 @@ mod tests {
             }
             assert!(hints["readOnlyHint"] == false || hints["destructiveHint"] == false);
         }
-        let writes: Vec<_> = tools
-            .iter()
-            .filter(|t| json!(t.annotations)["readOnlyHint"] == false)
-            .map(|t| &*t.name)
-            .collect();
-        assert_eq!(
-            writes,
-            [
-                "gearup.switch_context",
-                "gearup.sync",
-                "gearup.run_action",
-                "gearup.remote_download",
-                "editor.open",
-                "editor.patch"
-            ]
+    }
+
+    /// `execute` signs in on the first use of any of these tools, so a client must not run them as
+    /// if nothing could change. With a pinned role it never does, and the plain hints are true.
+    #[test]
+    fn hints_tell_that_first_use_signs_in() {
+        let named = |pinned, hint: &str, value: bool| {
+            let tools = tools(pinned).into_iter();
+            let found = tools.filter(|t| json!(t.annotations)[hint] == value);
+            found.map(|t| t.name.into_owned()).collect::<Vec<_>>()
+        };
+        let writes = [
+            "gearup.switch_context",
+            "gearup.sync",
+            "gearup.run_action",
+            "gearup.remote_download",
+            "editor.open",
+            "editor.patch",
+        ];
+        let first_use = [
+            "gearup.status",
+            "gearup.watch",
+            "gearup.discover_actions",
+            "gearup.remote_info",
+            "gearup.remote_launch_guide",
+            "catalog.list_taxonomies",
+            "editor.inspect",
+        ];
+        assert_eq!(named(Some(Role::Demand), "readOnlyHint", false), writes);
+        let changing = named(None, "readOnlyHint", false);
+        assert_eq!(changing.len(), writes.len() + first_use.len());
+        for name in writes.iter().chain(&first_use) {
+            assert!(changing.iter().any(|n| n == name), "{name}");
+        }
+        // Only the engines, which never sign in, stay on this computer.
+        let local = named(None, "openWorldHint", false);
+        assert!(
+            TOOLS
+                .iter()
+                .map(|t| t.name)
+                .eq(local.iter().map(String::as_str))
         );
+        let local = named(Some(Role::Demand), "openWorldHint", false);
+        assert_eq!(local[..2], ["gearup.status", "gearup.discover_actions"]);
+        assert_eq!(local.len(), TOOLS.len() + 2);
     }
 
     /// The schema and the struct that reads the request have to name the same fields.

@@ -1,8 +1,9 @@
 //! 역할별 GearUp Remote 설치파일의 조회, 검증 다운로드와 실행 안내.
 use crate::{
     Error, Result, failure,
-    local_engines::scoped_output_dir,
+    local_engines::{create_output_dir, open_output_dir, output_dir},
     remote_bridge::{self, Gateway},
+    safe_file::{Fault, Folder},
     session::{Role, Session},
 };
 use reqwest::Url;
@@ -10,13 +11,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    ffi::OsStr,
     io::{self, Write},
-    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
-use tempfile::NamedTempFile;
 
 const SESSION_PATH: &str = "/remote/session";
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
@@ -190,7 +189,7 @@ impl Operation {
                 let DownloadOptions { out_dir, force } = options(args)?;
                 let out_dir = out_dir.unwrap_or_else(default_dir);
                 // Refuse a folder outside the root before anything is sent.
-                scoped_output_dir(&out_dir, mcp)?;
+                open_output_dir(&out_dir, mcp)?;
                 Self::Download { out_dir, force }
             }
             "gearup.remote_launch_guide" => {
@@ -201,7 +200,7 @@ impl Operation {
                     out_dir => Some(out_dir.unwrap_or_else(default_dir)),
                 };
                 if let Some(dir) = &out_dir {
-                    scoped_output_dir(dir, mcp)?;
+                    open_output_dir(dir, mcp)?;
                 }
                 Self::LaunchGuide { out_dir }
             }
@@ -240,15 +239,21 @@ async fn download(
 ) -> Result<Value> {
     let sha256 = info.digest()?;
     let installer = Installer::of(session.role);
-    let mut path = scoped_output_dir(out_dir, mcp)?.join(installer.file_name);
-    let already_verified = !force && inspect(&path, &sha256).await? == LocalFile::Verified;
+    let name = OsStr::new(installer.file_name);
+    let path = output_dir(out_dir, mcp)?.join(name);
+    let already_verified = !force && {
+        let folder = open_output_dir(out_dir, mcp)?;
+        inspect(folder.as_ref(), name, &sha256).await? == LocalFile::Verified
+    };
     if !already_verified {
         let release =
             remote_bridge::release_location(gateway, installer.download_path, &sha256).await?;
-        let dir = create_output_dir(out_dir, mcp)?;
-        path = dir.join(installer.file_name);
+        // The folder stays open until the file has its name, so nothing can take its place.
+        let folder = create_output_dir(out_dir, mcp)?;
         // Dropping the temporary file deletes it, so no failure below leaves anything behind.
-        let mut file = NamedTempFile::new_in(&dir).map_err(|_| "OUTPUT_CREATE_FAILED")?;
+        let mut file = folder
+            .temporary()
+            .map_err(|fault| refused(fault, "OUTPUT_CREATE_FAILED"))?;
         let mut hash = Sha256::new();
         remote_bridge::download_release(gateway.server(), release, MAX_INSTALLER_BYTES, |chunk| {
             hash.update(chunk);
@@ -261,7 +266,9 @@ async fn download(
         file.as_file()
             .sync_all()
             .map_err(|_| "OUTPUT_WRITE_FAILED")?;
-        file.persist(&path).map_err(|_| "OUTPUT_REPLACE_FAILED")?;
+        folder
+            .persist(file, name)
+            .map_err(|fault| refused(fault, "OUTPUT_REPLACE_FAILED"))?;
     }
     let mut value = info.describe(&session.server);
     value["path"] = json!(path.display().to_string());
@@ -271,10 +278,11 @@ async fn download(
     Ok(value)
 }
 
-/// Creates the folder, then checks again that it did not lead out of the root.
-fn create_output_dir(out_dir: &str, mcp: bool) -> Result<PathBuf> {
-    fs::create_dir_all(scoped_output_dir(out_dir, mcp)?).map_err(|_| "OUTPUT_DIRECTORY_FAILED")?;
-    scoped_output_dir(out_dir, mcp)
+fn refused(fault: Fault, failed: &'static str) -> &'static str {
+    match fault {
+        Fault::Link => "PATH_OUTSIDE_ROOT",
+        _ => failed,
+    }
 }
 
 async fn launch_guide(
@@ -284,14 +292,15 @@ async fn launch_guide(
     mcp: bool,
 ) -> Result<Value> {
     let sha256 = info.digest()?;
-    let path = match out_dir {
-        Some(dir) => Some(scoped_output_dir(dir, mcp)?.join(Installer::of(session.role).file_name)),
-        None => None,
+    let name = OsStr::new(Installer::of(session.role).file_name);
+    let (path, folder) = match out_dir {
+        Some(dir) => (
+            Some(output_dir(dir, mcp)?.join(name)),
+            open_output_dir(dir, mcp)?,
+        ),
+        None => (None, None),
     };
-    let local = match &path {
-        Some(path) => inspect(path, &sha256).await?,
-        None => LocalFile::Missing,
-    };
+    let local = inspect(folder.as_ref(), name, &sha256).await?;
     let mut value = info.describe(&session.server);
     value["installer"] = json!({
         "path":path.map(|p| p.display().to_string()),
@@ -327,16 +336,19 @@ fn next_step(local: LocalFile) -> &'static str {
 }
 
 /// Compares the file with the expected digest. A symbolic link is never the verified installer.
-async fn inspect(path: &Path, sha256: &str) -> Result<LocalFile> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_INSTALLER_BYTES => {}
-        Ok(_) => return Ok(LocalFile::Different),
-        Err(_) => return Ok(LocalFile::Missing),
+async fn inspect(folder: Option<&Folder>, name: &OsStr, sha256: &str) -> Result<LocalFile> {
+    let mut file = match folder.map(|folder| folder.open_file(name)) {
+        Some(Ok(file)) => file,
+        None | Some(Err(Fault::Missing)) => return Ok(LocalFile::Missing),
+        Some(Err(Fault::Failed)) => return Err("INPUT_READ_FAILED".into()),
+        Some(Err(Fault::Link | Fault::WrongKind)) => return Ok(LocalFile::Different),
+    };
+    if file.metadata().map_err(|_| "INPUT_READ_FAILED")?.len() > MAX_INSTALLER_BYTES {
+        return Ok(LocalFile::Different);
     }
-    let owned = path.to_owned();
     let digest = tokio::task::spawn_blocking(move || -> io::Result<String> {
         let mut hash = Sha256::new();
-        io::copy(&mut File::open(owned)?, &mut hash)?;
+        io::copy(&mut file, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()))
     })
     .await

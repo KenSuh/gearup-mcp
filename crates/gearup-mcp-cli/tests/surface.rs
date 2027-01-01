@@ -165,6 +165,10 @@ fn demand_floorplan_action_runs_the_local_engine() {
             json!({"sourcePath":"root/plan.png","width_mm":8000}),
             "INVALID_ACTION_INPUT",
         ),
+        (
+            json!({"sourcePath":"root/plan.png","widthMm":null,"depthMm":null}),
+            "INVALID_ACTION_INPUT",
+        ),
         (json!({}), "INVALID_ACTION_INPUT"),
         (json!({"sourcePath":"missing.png"}), "INPUT_OPEN_FAILED"),
     ] {
@@ -1946,6 +1950,12 @@ fn a_file_in_an_answer_is_verified_and_saved() {
             assert_eq!(save(link, 1)["error"], "OUTPUT_PATH_REFUSED");
         }
         assert!(!dir.join("nothing").exists());
+        // A link further up is refused as well, also without GEARUP_FILE_ROOT.
+        symlink("root", dir.join("linked")).unwrap();
+        for path in ["linked/a.pdf", "linked/inside/a.pdf", "root/up/a.pdf"] {
+            assert_eq!(save(path, 1)["error"], "OUTPUT_PATH_REFUSED", "{path}");
+        }
+        assert!(!dir.join("root/a.pdf").exists() && !dir.join("a.pdf").exists());
     }
     let confined = |out: &str, code: i32| {
         let output = gearup(dir)
@@ -1988,7 +1998,7 @@ fn local_files_are_attached_to_an_input() {
     fs::write(dir.join("empty.txt"), "").unwrap();
     fs::create_dir_all(dir.join("root")).unwrap();
     fs::write(dir.join("root/in.png"), &png).unwrap();
-    const LIMIT: usize = 6 * 1024 * 1024;
+    const LIMIT: usize = 5 * 1024 * 1024;
     fs::write(dir.join("full.txt"), vec![b'a'; LIMIT]).unwrap();
     fs::write(dir.join("large.txt"), vec![b'a'; LIMIT + 1]).unwrap();
     let send = |id: &str, files: &[&str], code: i32| {
@@ -2046,6 +2056,16 @@ fn local_files_are_attached_to_an_input() {
         let linked = send(id, &["file=link.txt"], 1);
         assert_eq!(linked["error"], "ATTACHMENT_REFUSED");
         assert_eq!(confined("link.png"), "PATH_OUTSIDE_ROOT");
+        // A link further up is refused as well, with and without a root.
+        fs::create_dir(dir.join("root/sub")).unwrap();
+        fs::write(dir.join("root/sub/in.png"), &png).unwrap();
+        symlink("root", dir.join("linked")).unwrap();
+        symlink("sub", dir.join("root/linked")).unwrap();
+        for path in ["linked/in.png", "linked/sub/in.png", "root/linked/in.png"] {
+            let refused = send(id, &[&format!("file={path}")], 1);
+            assert_eq!(refused["error"], "ATTACHMENT_REFUSED", "{path}");
+        }
+        assert_eq!(confined("linked/in.png"), "PATH_OUTSIDE_ROOT");
     }
 
     let requests = worker.join().unwrap();
@@ -2069,6 +2089,10 @@ fn local_files_are_attached_to_an_input() {
         json!({"fileName":"plan=1.png","mimeType":"image/png","contentBase64":L_SHAPE})
     );
     assert_eq!(input(3)["file"]["byteSize"], LIMIT);
+    // The other limit of the gateway. The file that is one byte larger never got there.
+    let base64 = input(3)["file"]["contentBase64"].as_str().unwrap().len();
+    assert!(base64 <= 7_000_000, "{base64}");
+    assert_eq!(requests.len(), 4);
 }
 
 /// Stands in for the browser launcher, so no real browser opens.
@@ -2292,6 +2316,48 @@ fn resources_and_prompts_come_from_the_gateway() {
     }
 }
 
+/// Only an accepted request can tell that the method does not exist. A refused one with the same
+/// code is not an empty list.
+#[test]
+fn a_refused_list_is_not_an_empty_list() {
+    let lists = ["resources/list", "resources/templates/list", "prompts/list"];
+    for (status, fails) in [
+        ("200 OK", false),
+        ("401 Unauthorized", true),
+        ("403 Forbidden", true),
+        ("404 Not Found", true),
+        ("500 Internal Server Error", true),
+    ] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let error = json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32601,"message":"GATEWAY_WORDS"}});
+        let answers = vec![("application/json", error.to_string()); lists.len()];
+        let (server, worker) = mock_with(answers, move |_| status);
+        fs::write(dir.join("m.json"), manifest(vec![]).to_string()).unwrap();
+        let sync = ["sync", "--server", &server, "--manifest-file", "m.json"];
+        run(dir, &sync, 0);
+        let mut command = gearup(dir);
+        command
+            .env("GEARUP_TOKEN", "fixture-secret")
+            .env("GEARUP_TOKEN_ORIGIN", &server);
+        let requests = lists.iter().map(|method| (*method, json!({}))).collect();
+        let replies = stdio_requests(&mut command, requests);
+        for (method, reply) in lists.iter().zip(&replies[1..]) {
+            if fails {
+                assert!(reply["result"].is_null(), "{status} {method} {reply}");
+                assert_eq!(reply["error"]["message"], "GATEWAY_WORDS");
+                // Not the code that clients take for a method that is not there.
+                assert_eq!(reply["error"]["code"], -32603, "{status} {method}");
+            } else {
+                let list = reply["result"].as_object().unwrap();
+                assert!(list.values().any(|v| *v == json!([])), "{method} {reply}");
+            }
+        }
+        assert_eq!(worker.join().unwrap().len(), lists.len());
+    }
+}
+
 #[test]
 fn resources_and_prompts_need_a_session_of_the_same_role() {
     let all = || {
@@ -2339,6 +2405,10 @@ fn resources_and_prompts_need_a_session_of_the_same_role() {
 #[test]
 fn listed_tools_carry_hints_and_exact_schemas() {
     let tmp = tempdir().unwrap();
+    let sized = |mut arguments: Value| {
+        arguments["bytes_base64"] = json!(L_SHAPE);
+        json!({"name":"floorplan.vectorize","arguments":arguments})
+    };
     let replies = stdio_requests(
         &mut gearup(tmp.path()),
         vec![
@@ -2357,6 +2427,10 @@ fn listed_tools_carry_hints_and_exact_schemas() {
                 json!({"name":"floorplan.vectorize",
                     "arguments":{"bytes_base64":L_SHAPE,"widthMm":8000}}),
             ),
+            ("tools/call", sized(json!({"widthMm":null}))),
+            ("tools/call", sized(json!({"depthMm":null}))),
+            ("tools/call", sized(json!({"widthMm":null,"depthMm":null}))),
+            ("tools/call", sized(json!({"widthMm":null,"depthMm":6000}))),
         ],
     );
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
@@ -2371,7 +2445,22 @@ fn listed_tools_carry_hints_and_exact_schemas() {
         find("gearup.run_action")["annotations"]["destructiveHint"],
         true
     );
-    assert_eq!(find("gearup.status")["annotations"]["readOnlyHint"], true);
+    // Without a role, the first use of these signs in at the gateway and saves the session.
+    for name in ["gearup.status", "gearup.discover_actions"] {
+        let hints = &find(name)["annotations"];
+        assert_eq!(hints["readOnlyHint"], false, "{name}");
+        assert_eq!(hints["openWorldHint"], true, "{name}");
+        assert_eq!(hints["destructiveHint"], false, "{name}");
+    }
+    assert_eq!(find("gearup.whoami")["annotations"]["readOnlyHint"], true);
+    let list = vec![("tools/list", json!({}))];
+    let pinned = stdio_requests_as(&mut gearup(tmp.path()), &["--role", "demand"], list);
+    let pinned = pinned[1]["result"]["tools"].as_array().unwrap();
+    for name in ["gearup.status", "gearup.discover_actions"] {
+        let tool = pinned.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+    }
     for name in ["ooxml.pptx_patch", "ooxml.hwpx_patch"] {
         let request = &find(name)["inputSchema"]["properties"]["request"];
         let kinds = &request["properties"]["patches"]["items"]["oneOf"];
@@ -2385,4 +2474,10 @@ fn listed_tools_carry_hints_and_exact_schemas() {
     assert_eq!(replies[4]["result"]["isError"], true);
     let error = &replies[4]["result"]["structuredContent"]["error"];
     assert!(error.as_str().unwrap().contains("must be given together"));
+    // A size of null is not a size that was left out.
+    for reply in &replies[5..] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert!(error.as_str().unwrap().contains("null"), "{reply}");
+    }
 }

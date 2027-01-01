@@ -1,23 +1,27 @@
 //! 액션 입력에 로컬 파일을 첨부하고, 응답에 담긴 파일을 검증해 저장한다.
 use crate::{
     Result, field,
-    local_engines::{scoped_output_dir, scoped_path},
-    read_file,
-    registry_sync::{Caller, execute, input_schema},
+    local_engines::beneath_root,
+    read_opened,
+    registry_sync::{Caller, execute_with, input_schema},
+    safe_file::{self, Fault, Folder},
+    session::Snapshot,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
-    io::{ErrorKind, Write},
+    cell::Cell,
+    env,
+    ffi::OsString,
+    io::Write,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
-/// The most that one attached file may hold before it is encoded.
-const MAX_ATTACHMENT_BYTES: usize = 6 * 1024 * 1024;
+/// The most that one attached file may hold before it is encoded. The gateway accepts no more, and
+/// at most 7,000,000 characters of Base64.
+const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_PATH_DEPTH: usize = 16;
 
 /// Runs an action for the command line. `attachments` are `<dot.path>=<local file>`. With `out`,
@@ -27,19 +31,20 @@ pub(crate) async fn run(
     attachments: &[String],
     out: Option<&str>,
 ) -> Result<Value> {
-    // An unusable destination has to fail before the action runs, as some run only once.
-    if let Some(out) = out {
-        output_path(out)?;
-    }
+    // An unusable destination has to fail before the action runs, as some run only once. Its folder
+    // stays open until the file is saved there.
+    let out = out.map(Output::open).transpose()?;
+    // The schema and the action belong to the same session, even if somebody signs in meanwhile.
+    let snapshot = Snapshot::read()?;
     if !attachments.is_empty() {
-        let schema = input_schema(field(&args, "actionId")?)?;
+        let schema = input_schema(&snapshot, field(&args, "actionId")?)?;
         for attachment in attachments {
             attach(&mut args["input"], &schema, attachment)?;
         }
     }
-    let result = execute("gearup.run_action", args, Caller::Cli).await?;
+    let result = execute_with("gearup.run_action", args, Caller::Cli, snapshot).await?;
     match out {
-        Some(out) => save(result, out),
+        Some(out) => save(result, &out),
         None => Ok(result),
     }
 }
@@ -49,18 +54,77 @@ fn confined() -> bool {
     env::var_os("GEARUP_FILE_ROOT").is_some()
 }
 
-/// Where `out` leads. Only a new name or a regular file is accepted, never a link.
-fn output_path(out: &str) -> Result<PathBuf> {
-    let path = scoped_output_dir(out, confined())?;
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        _ => return Err("OUTPUT_PATH_REFUSED".into()),
+/// The absolute path of a file that the user named. Nothing is opened yet.
+fn locate(path: &str) -> Result<PathBuf> {
+    if confined() {
+        beneath_root(path)
+    } else {
+        std::path::absolute(path).map_err(|_| "INVALID_PATH".into())
     }
-    if !path.parent().is_some_and(Path::is_dir) {
-        return Err("OUTPUT_DIRECTORY_MISSING".into());
+}
+
+/// The reason for a link in a path. Beneath GEARUP_FILE_ROOT it is the same as for a path that
+/// leads out of it, so the answer does not tell what is there.
+fn link_refused(otherwise: &'static str) -> &'static str {
+    if confined() {
+        "PATH_OUTSIDE_ROOT"
+    } else {
+        otherwise
     }
-    Ok(path)
+}
+
+/// Where `--out` leads: a new name or a regular file in a folder that exists and is open.
+struct Output {
+    folder: Folder,
+    name: OsString,
+}
+
+impl Output {
+    fn open(out: &str) -> Result<Self> {
+        let path = locate(out)?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err("OUTPUT_PATH_REFUSED".into());
+        };
+        let folder = Folder::open(parent).map_err(|fault| match fault {
+            Fault::Link => link_refused("OUTPUT_PATH_REFUSED"),
+            Fault::Missing | Fault::WrongKind => "OUTPUT_DIRECTORY_MISSING",
+            Fault::Failed => "OUTPUT_PATH_REFUSED",
+        })?;
+        let output = Self {
+            folder,
+            name: name.to_owned(),
+        };
+        output
+            .folder
+            .accepts(&output.name)
+            .map_err(|fault| Self::refused(fault, "OUTPUT_PATH_REFUSED"))?;
+        Ok(output)
+    }
+
+    fn refused(fault: Fault, failed: &'static str) -> &'static str {
+        match fault {
+            Fault::Link => link_refused("OUTPUT_PATH_REFUSED"),
+            Fault::WrongKind => "OUTPUT_PATH_REFUSED",
+            Fault::Missing | Fault::Failed => failed,
+        }
+    }
+
+    /// Writes a temporary file in the folder and renames it, so there is never half a file.
+    fn write(&self, bytes: &[u8]) -> Result<PathBuf> {
+        let mut file = self
+            .folder
+            .temporary()
+            .map_err(|fault| Self::refused(fault, "OUTPUT_CREATE_FAILED"))?;
+        file.write_all(bytes)
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| "OUTPUT_WRITE_FAILED")?;
+        // Something else may be there since the first check.
+        self.folder
+            .accepts(&self.name)
+            .and_then(|()| self.folder.persist(file, &self.name))
+            .map_err(|fault| Self::refused(fault, "OUTPUT_REPLACE_FAILED"))?;
+        Ok(self.folder.path().join(&self.name))
+    }
 }
 
 /// A file in the answer of an action.
@@ -74,7 +138,7 @@ struct FilePayload {
     content_base64: String,
 }
 
-fn save(result: Value, out: &str) -> Result<Value> {
+fn save(result: Value, out: &Output) -> Result<Value> {
     if result.get("contentBase64").is_none() {
         // The action did run, so its answer must not get lost.
         return Ok(json!({"ok":false,"error":"NO_FILE_IN_RESPONSE",
@@ -92,15 +156,7 @@ fn save(result: Value, out: &str) -> Result<Value> {
     if !sha256.eq_ignore_ascii_case(&file.sha256) {
         return Err("FILE_SHA256_MISMATCH".into());
     }
-    // Something else may be there since the first check.
-    let path = output_path(out)?;
-    let dir = path.parent().ok_or("OUTPUT_DIRECTORY_MISSING")?;
-    // Dropping the temporary file deletes it. The rename replaces a link and does not follow it.
-    let mut tmp = NamedTempFile::new_in(dir).map_err(|_| "OUTPUT_CREATE_FAILED")?;
-    tmp.write_all(&bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|_| "OUTPUT_WRITE_FAILED")?;
-    tmp.persist(&path).map_err(|_| "OUTPUT_REPLACE_FAILED")?;
+    let path = out.write(&bytes)?;
     Ok(
         json!({"ok":true,"savedPath":path.display().to_string(),"fileName":file.file_name,
         "mimeType":file.mime_type,"byteSize":file.byte_size,"sha256":sha256}),
@@ -113,9 +169,9 @@ fn attach(input: &mut Value, schema: &Value, attachment: &str) -> Result<()> {
         .filter(|(_, file)| !file.is_empty())
         .ok_or("INVALID_ATTACHMENT")?;
     let target = target_path(target)?;
-    let slot = slot(input, &target)?;
+    let place = slot(input, &target)?;
     let (name, bytes) = read_attachment(file)?;
-    let mut value = json!({
+    *place = json!({
         "fileName":name,
         "mimeType":mime_type(&name, &bytes),
         "byteSize":bytes.len(),
@@ -123,14 +179,17 @@ fn attach(input: &mut Value, schema: &Value, attachment: &str) -> Result<()> {
         "contentBase64":STANDARD.encode(&bytes),
     });
     // Most actions take a file without its size and digest, and refuse keys they do not know.
-    if let Some(fields) = value.as_object_mut() {
-        for key in ["byteSize", "sha256"] {
-            if refuses(schema, &target, key) {
-                fields.shift_remove(key);
-            }
-        }
+    let unwanted = unwanted_metadata(schema, input, &target);
+    let mut file = input;
+    for part in &target {
+        file = match index(part) {
+            Some(i) if file.is_array() => &mut file[i],
+            _ => &mut file[*part],
+        };
     }
-    *slot = value;
+    if let Some(fields) = file.as_object_mut() {
+        fields.retain(|key, _| !unwanted.contains(&key.as_str()));
+    }
     Ok(())
 }
 
@@ -185,47 +244,188 @@ fn slot<'a>(input: &'a mut Value, path: &[&str]) -> Result<&'a mut Value> {
     Ok(at)
 }
 
-/// The schema itself and every alternative in it.
-fn alternatives(schema: &Value) -> Vec<&Value> {
-    let nested = ["anyOf", "oneOf", "allOf"]
+/// The keys of an attached file that only describe it. They are the only ones to leave out.
+const METADATA: [&str; 2] = ["byteSize", "sha256"];
+
+/// The metadata to leave out of the file at `path`, as little as `schema` allows. All of it, if the
+/// schema refuses the input either way or cannot be followed.
+fn unwanted_metadata(schema: &Value, input: &Value, path: &[&str]) -> &'static [&'static str] {
+    const CHOICES: [&[&str]; 3] = [&[], &["sha256"], &["byteSize"]];
+    CHOICES
         .into_iter()
-        .filter_map(|key| schema[key].as_array())
-        .flatten()
-        .flat_map(alternatives);
-    std::iter::once(schema).chain(nested).collect()
+        .find(|omitted| {
+            let fit = Fit {
+                root: schema,
+                omitted,
+                left: Cell::new(MAX_SCHEMA_STEPS),
+            };
+            fit.accepts(schema, input, path, &mut vec![], 0)
+        })
+        .unwrap_or(&METADATA)
 }
 
-/// Whether `schema` describes the object at `path` and allows no `key` in it.
-fn refuses(schema: &Value, path: &[&str], key: &str) -> bool {
-    let mut at = alternatives(schema);
-    for part in path {
-        at = at
-            .into_iter()
-            .filter_map(|schema| match schema["properties"].get(part) {
-                None if index(part).is_some() => schema.get("items"),
-                found => found,
-            })
-            .flat_map(alternatives)
-            .collect();
+/// How many schemas may be inside each other, also through references.
+const MAX_SCHEMA_DEPTH: usize = 64;
+/// References can name the same schema again and again without a cycle, so the work has a limit too.
+const MAX_SCHEMA_STEPS: usize = 10_000;
+
+/// Looks at the parts of a JSON Schema that decide on the keys of one object in an input. It is not
+/// a validator: the gateway checks the values. What it cannot follow does not fit.
+struct Fit<'a> {
+    root: &'a Value,
+    omitted: &'a [&'a str],
+    left: Cell<usize>,
+}
+
+impl<'a> Fit<'a> {
+    /// Whether `schema` accepts `value`, which has the file at `path`. `refs` are the references
+    /// that led to this schema for the same value, so meeting one again is a cycle.
+    fn accepts(
+        &self,
+        schema: &'a Value,
+        value: &Value,
+        path: &[&str],
+        refs: &mut Vec<&'a str>,
+        depth: usize,
+    ) -> bool {
+        let Some(left) = self.left.get().checked_sub(1) else {
+            return false;
+        };
+        self.left.set(left);
+        if depth > MAX_SCHEMA_DEPTH {
+            return false;
+        }
+        let Some(rules) = schema.as_object() else {
+            return !forbids(schema);
+        };
+        let kind = if value.is_array() { "array" } else { "object" };
+        let fits_type = match rules.get("type") {
+            Some(Value::String(name)) => name == kind,
+            Some(Value::Array(names)) => names.iter().any(|name| name == kind),
+            _ => true,
+        };
+        if !fits_type {
+            return false;
+        }
+        if let Some(Value::String(pointer)) = rules.get("$ref") {
+            let Some(target) = self
+                .resolve(pointer)
+                .filter(|_| !refs.contains(&&**pointer))
+            else {
+                return false;
+            };
+            refs.push(pointer);
+            let fits = self.accepts(target, value, path, refs, depth + 1);
+            refs.pop();
+            if !fits {
+                return false;
+            }
+        }
+        let branches = |key: &str| rules.get(key).and_then(Value::as_array);
+        // Every branch has to agree.
+        if let Some(all) = branches("allOf")
+            && !all
+                .iter()
+                .all(|schema| self.accepts(schema, value, path, refs, depth + 1))
+        {
+            return false;
+        }
+        // One branch has to accept the whole object. Two that each accept a part are not enough.
+        for any in ["anyOf", "oneOf"].into_iter().filter_map(branches) {
+            if !any
+                .iter()
+                .any(|schema| self.accepts(schema, value, path, refs, depth + 1))
+            {
+                return false;
+            }
+        }
+        match value {
+            Value::Object(fields) => self.accepts_fields(rules, fields, path, depth),
+            Value::Array(items) => {
+                let Some((i, rest)) = path.split_first().and_then(|(p, r)| Some((index(p)?, r)))
+                else {
+                    return true;
+                };
+                let rule = match rules.get("prefixItems").and_then(|list| list.get(i)) {
+                    None => rules.get("items"),
+                    found => found,
+                };
+                rule.is_none_or(|rule| self.accepts(rule, &items[i], rest, &mut vec![], depth + 1))
+            }
+            _ => true,
+        }
     }
-    let mut objects = at
-        .into_iter()
-        .filter(|schema| schema["properties"].is_object())
-        .peekable();
-    objects.peek().is_some()
-        && objects.all(|schema| {
-            schema["additionalProperties"] == false && schema["properties"].get(key).is_none()
-        })
+
+    fn accepts_fields(
+        &self,
+        rules: &'a Map<String, Value>,
+        fields: &Map<String, Value>,
+        path: &[&str],
+        depth: usize,
+    ) -> bool {
+        let omitted = |key: &str| path.is_empty() && self.omitted.contains(&key);
+        // Further up, something that is still missing may be the next attachment.
+        if path.is_empty()
+            && let Some(required) = rules.get("required").and_then(Value::as_array)
+            && !required
+                .iter()
+                .filter_map(Value::as_str)
+                .all(|key| fields.contains_key(key) && !omitted(key))
+        {
+            return false;
+        }
+        let additional = rules.get("additionalProperties");
+        fields
+            .iter()
+            .filter(|(key, _)| !omitted(key))
+            .all(|(key, value)| {
+                let next = path.first().is_some_and(|part| part == key);
+                let rule = match rules.get("properties").and_then(|known| known.get(key)) {
+                    // Patterns are not read, so they only speak for keys that nothing is decided about.
+                    None if additional.is_some_and(forbids) => {
+                        let decides = next || (path.is_empty() && METADATA.contains(&key.as_str()));
+                        return !decides && rules.contains_key("patternProperties");
+                    }
+                    None => additional,
+                    known => known,
+                };
+                rule.is_none_or(|rule| {
+                    !forbids(rule)
+                        && fits_constant(rule, value)
+                        && (!next || self.accepts(rule, value, &path[1..], &mut vec![], depth + 1))
+                })
+            })
+    }
+
+    /// Follows a reference within the schema. Others are unknown here.
+    fn resolve(&self, reference: &str) -> Option<&'a Value> {
+        self.root.pointer(reference.strip_prefix('#')?)
+    }
+}
+
+/// A schema that nothing fits: `false`, or the `{"not":{}}` that some generators write for it.
+fn forbids(schema: &Value) -> bool {
+    *schema == false || schema["not"] == json!({}) || schema["not"] == true
+}
+
+/// Tells the branches of a union apart by a field with a fixed value.
+fn fits_constant(schema: &Value, value: &Value) -> bool {
+    schema.get("const").is_none_or(|constant| constant == value)
+        && schema["enum"]
+            .as_array()
+            .is_none_or(|allowed| allowed.contains(value))
 }
 
 fn read_attachment(file: &str) -> Result<(String, Vec<u8>)> {
-    let path = scoped_path(file, confined())?;
-    let meta = fs::symlink_metadata(&path).map_err(|_| "INPUT_OPEN_FAILED")?;
-    // A link, folder or device. Opening some of these would block.
-    if !meta.is_file() {
-        return Err("ATTACHMENT_REFUSED".into());
-    }
-    if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+    let path = locate(file)?;
+    // A folder or device is refused unopened, as opening some of these would block.
+    let opened = safe_file::open_file(&path).map_err(|fault| match fault {
+        Fault::Link => link_refused("ATTACHMENT_REFUSED"),
+        Fault::WrongKind => "ATTACHMENT_REFUSED",
+        Fault::Missing | Fault::Failed => "INPUT_OPEN_FAILED",
+    })?;
+    let size = opened.metadata().map_err(|_| "INPUT_OPEN_FAILED")?.len();
+    if size > MAX_ATTACHMENT_BYTES as u64 {
         return Err("ATTACHMENT_TOO_LARGE".into());
     }
     let name = path
@@ -233,7 +433,7 @@ fn read_attachment(file: &str) -> Result<(String, Vec<u8>)> {
         .and_then(|name| name.to_str())
         .ok_or("INVALID_PATH")?
         .to_owned();
-    let bytes = read_file(&path, MAX_ATTACHMENT_BYTES)?;
+    let bytes = read_opened(opened, MAX_ATTACHMENT_BYTES)?;
     if bytes.is_empty() {
         return Err("ATTACHMENT_EMPTY".into());
     }
@@ -345,24 +545,171 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_a_closed_schema_refuses_a_key() {
-        let closed = json!({"properties":{"fileName":{}},"additionalProperties":false});
-        let full = json!({"properties":{"sha256":{}},"additionalProperties":false});
-        let object = |file: Value| json!({"properties":{"file":file}});
-        for (schema, refused) in [
-            (object(closed.clone()), true),
-            (object(json!({"anyOf":[closed, closed]})), true),
-            (object(json!({"anyOf":[closed, full]})), false),
-            (object(full), false),
-            (object(json!({"properties":{"fileName":{}}})), false),
-            (object(json!({"type":"object"})), false),
-            (json!({"type":"object"}), false),
-        ] {
-            assert_eq!(refuses(&schema, &["file"], "sha256"), refused, "{schema}");
+    /// A closed schema for a file with these keys besides the three that every file has.
+    fn closed(extra: &[&str]) -> Value {
+        let mut schema = json!({"type":"object","properties":
+            {"fileName":{},"mimeType":{},"contentBase64":{}},"additionalProperties":false});
+        for key in extra {
+            schema["properties"][key] = json!({});
         }
-        let list = json!({"properties":{"files":{"type":"array","items":closed}}});
-        assert!(refuses(&list, &["files", "0"], "sha256"));
+        schema
+    }
+
+    /// The metadata that stays in a file at `path`.
+    fn kept(schema: &Value, mut input: Value, path: &[&str]) -> Vec<&'static str> {
+        *slot(&mut input, path).unwrap() = json!({"fileName":"a.png","mimeType":"image/png",
+            "byteSize":1,"sha256":"0","contentBase64":"AA=="});
+        let unwanted = unwanted_metadata(schema, &input, path);
+        let kept = METADATA.into_iter().filter(|key| !unwanted.contains(key));
+        kept.collect()
+    }
+
+    fn kept_in(file: Value) -> Vec<&'static str> {
+        let schema = json!({"type":"object","properties":{"file":file}});
+        kept(&schema, json!({}), &["file"])
+    }
+
+    const BOTH: [&str; 2] = METADATA;
+    const NONE: [&str; 0] = [];
+
+    #[test]
+    fn only_a_closed_schema_refuses_metadata() {
+        for (file, expected) in [
+            (closed(&[]), &NONE[..]),
+            (closed(&["sha256"]), &["sha256"]),
+            (closed(&["byteSize"]), &["byteSize"]),
+            (closed(&BOTH), &BOTH),
+            (json!({"properties":{"fileName":{}}}), &BOTH),
+            (json!({"type":"object"}), &BOTH),
+            (json!(true), &BOTH),
+            (json!({"properties":{"sha256":{"not":{}}}}), &["byteSize"]),
+            (json!({"properties":{"sha256":false}}), &["byteSize"]),
+            // Required and forbidden cannot both hold, so nothing fits and only the file stays.
+            (
+                json!({"required":["sha256"],"properties":{"sha256":false}}),
+                &NONE,
+            ),
+        ] {
+            assert_eq!(kept_in(file.clone()), expected, "{file}");
+        }
+        assert_eq!(kept(&json!({}), json!({}), &["file"]), BOTH);
+        let list = json!({"properties":{"files":{"type":"array","items":closed(&[])}}});
+        assert_eq!(kept(&list, json!({}), &["files", "0"]), NONE);
+        let map = json!({"properties":{"files":{"additionalProperties":closed(&[])}}});
+        assert_eq!(kept(&map, json!({}), &["files", "a"]), NONE);
+    }
+
+    #[test]
+    fn every_branch_of_all_of_has_to_permit_metadata() {
+        let open = json!({"type":"object","properties":{"sha256":{},"byteSize":{}}});
+        for (all, expected) in [
+            (json!([open, closed(&["byteSize"])]), &["byteSize"][..]),
+            (json!([closed(&["byteSize"]), open]), &["byteSize"]),
+            (json!([closed(&["byteSize"]), closed(&["sha256"])]), &NONE),
+            (json!([closed(&BOTH), closed(&BOTH)]), &BOTH),
+            (json!([open, {"allOf":[open, closed(&[])]}]), &NONE),
+        ] {
+            assert_eq!(kept_in(json!({"allOf":all})), expected, "{all}");
+        }
+        // The same holds further up, where each branch describes the whole input.
+        let input = |file: Value| json!({"properties":{"file":file}});
+        let schema = json!({"allOf":[input(open.clone()), input(closed(&[]))]});
+        assert_eq!(kept(&schema, json!({}), &["file"]), NONE);
+        // Keys beside `allOf` are one more branch.
+        let mut beside = closed(&[]);
+        beside["allOf"] = json!([open]);
+        assert_eq!(kept_in(beside), NONE);
+    }
+
+    #[test]
+    fn metadata_fits_one_whole_branch_of_a_union() {
+        for key in ["anyOf", "oneOf"] {
+            for (any, expected) in [
+                (json!([closed(&[]), closed(&BOTH)]), &BOTH[..]),
+                (json!([closed(&[]), closed(&[])]), &NONE),
+                // Neither branch takes both, although each key is in one of them.
+                (
+                    json!([closed(&["sha256"]), closed(&["byteSize"])]),
+                    &["byteSize"],
+                ),
+                // A branch for something else than a file does not count.
+                (
+                    json!([{"properties":{"url":{},"sha256":{}},"additionalProperties":false},
+                        {"type":"string"}, {"type":"null"}, closed(&[])]),
+                    &NONE,
+                ),
+            ] {
+                assert_eq!(kept_in(json!({key:any})), expected, "{key} {any}");
+            }
+        }
+        let branch = |kind: &str, file: Value| json!({"properties":{"kind":{"const":kind},"file":file},"additionalProperties":false});
+        let schema = json!({"oneOf":[branch("a", closed(&BOTH)), branch("b", closed(&[]))]});
+        assert_eq!(kept(&schema, json!({"kind":"a"}), &["file"]), BOTH);
+        assert_eq!(kept(&schema, json!({"kind":"b"}), &["file"]), NONE);
+    }
+
+    #[test]
+    fn local_references_are_followed() {
+        let with = |file: Value| {
+            json!({"properties":{"file":file},"$defs":{
+                "a/b":closed(&["byteSize"]),
+                "strict":closed(&[]),
+                "chain":{"$ref":"#/$defs/strict"}}})
+        };
+        for (file, expected) in [
+            (json!({"$ref":"#/$defs/strict"}), &NONE[..]),
+            (json!({"$ref":"#/$defs/chain"}), &NONE),
+            (json!({"$ref":"#/$defs/a~1b"}), &["byteSize"]),
+            (
+                json!({"allOf":[{"$ref":"#/$defs/a~1b"}, {}]}),
+                &["byteSize"],
+            ),
+            (
+                json!({"anyOf":[{"type":"null"}, {"$ref":"#/$defs/strict"}]}),
+                &NONE,
+            ),
+            // What cannot be looked up might be strict.
+            (json!({"$ref":"#/$defs/missing"}), &NONE),
+            (json!({"$ref":"https://gearup.kr/file.json"}), &NONE),
+        ] {
+            let schema = with(file.clone());
+            assert_eq!(kept(&schema, json!({}), &["file"]), expected, "{file}");
+        }
+    }
+
+    #[test]
+    fn cyclic_references_end() {
+        for defs in [
+            json!({"a":{"$ref":"#/$defs/a"}}),
+            json!({"a":{"$ref":"#/$defs/b"},"b":{"allOf":[{"$ref":"#/$defs/a"}]}}),
+            json!({"a":{"anyOf":[{"$ref":"#/$defs/a"}, {"$ref":"#/$defs/a"}]}}),
+        ] {
+            let schema = json!({"properties":{"file":{"$ref":"#/$defs/a"}},"$defs":defs});
+            assert_eq!(kept(&schema, json!({}), &["file"]), NONE, "{defs}");
+        }
+        // A cycle beside a branch that does end leaves that branch usable.
+        let defs = json!({"a":{"anyOf":[{"$ref":"#/$defs/a"}, closed(&["sha256"])]}});
+        let schema = json!({"properties":{"file":{"$ref":"#/$defs/a"}},"$defs":defs});
+        assert_eq!(kept(&schema, json!({}), &["file"]), ["sha256"]);
+        // A tree that contains itself is fine, since each level has a value of its own.
+        let tree = json!({"properties":{"next":{"$ref":"#"},"file":closed(&[])},
+            "additionalProperties":false});
+        assert_eq!(kept(&tree, json!({}), &["next", "next", "file"]), NONE);
+        // No cycle, but twice the work with every step, and a chain that is too deep.
+        let mut defs = json!({"d0":closed(&BOTH)});
+        let mut chain = json!({"d0":closed(&BOTH)});
+        for i in 1..5000 {
+            let next = json!({"$ref":format!("#/$defs/d{}", i - 1)});
+            chain[format!("d{i}")] = next.clone();
+            if i <= 40 {
+                defs[format!("d{i}")] = json!({"allOf":[next, next]});
+            }
+        }
+        for (defs, last) in [(defs, 40), (chain, 4999)] {
+            let file = json!({"$ref":format!("#/$defs/d{last}")});
+            let schema = json!({"properties":{"file":file},"$defs":defs});
+            assert_eq!(kept(&schema, json!({}), &["file"]), NONE);
+        }
     }
 
     #[test]

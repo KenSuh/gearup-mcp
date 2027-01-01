@@ -97,15 +97,17 @@ cargo run --locked -p gearup-mcp-cli -- logout
 
 ## Files of Actions
 
-- `--out <file>` saves the file in an answer after its size and SHA-256 match, and prints only its description. Otherwise nothing is written and a file that is already there stays. The output must be a new name or a regular file in a folder that exists, never a link. This is checked before the action runs.
-- `--attach <dot.path>=<file>` puts a local file of up to 6 MiB into the input and can be repeated. A number in the path is a place in a list. The type comes from the first bytes of the file. `byteSize` and `sha256` are left out where the schema of the action does not allow them.
-- With `GEARUP_FILE_ROOT` set, both are relative to it, and no part of the path may be a symbolic link.
+- `--out <file>` saves the file in an answer after its size and SHA-256 match, and prints only its description. Otherwise nothing is written and a file that is already there stays. The output must be a new name or a regular file in a folder that exists. This is checked before the action runs, and the folder stays open until the file is saved in it.
+- `--attach <dot.path>=<file>` puts a local file of up to 5 MiB into the input and can be repeated. A number in the path is a place in a list. The type comes from the first bytes of the file. `byteSize` and `sha256` are left out where the schema of the action does not allow them. `allOf`, `anyOf`, `oneOf` and references within the schema are followed.
+- No part of either path may be a symbolic link, with or without `GEARUP_FILE_ROOT`. This includes links of the system: on macOS write `/private/tmp/a.pdf` and not `/tmp/a.pdf`. With `GEARUP_FILE_ROOT` set, both are relative to it.
+- A command uses the session and login that it read at its start for everything it does.
 - `editor open --open` opens the editor in a browser if its address is on the very origin of the server. MCP tools cannot do that.
 
 ## MCP Resources and Prompts
 
-- `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get` go to the gateway with the login, role and scope of the session. Without a session they fail with `SYNC_REQUIRED`. If the gateway does not know a list method yet, the list is empty.
-- `floorplan.vectorize` takes `widthMm` and `depthMm` together, or neither for a drawing in pixels.
+- `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list` and `prompts/get` go to the gateway with the login, role and scope of the session. Without a session they fail with `SYNC_REQUIRED`. If the gateway accepts the request but does not know a list method yet, the list is empty. A refused request, such as one with HTTP `401`, always fails.
+- Tools that may sign in on first use are not marked as read-only (`readOnlyHint`). With `mcp --role <role>` the server never does that, and the tools that only read are marked as such.
+- `floorplan.vectorize` takes `widthMm` and `depthMm` together, or neither for a drawing in pixels. `null` is refused.
 
 ## Local Actions, Paths and Exit Codes
 

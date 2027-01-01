@@ -73,7 +73,11 @@ const SYNC: &str = "Run 'gearup sync --server <url>'";
 /// Runs every check. Nothing is written, and a stored login is not renewed.
 pub(crate) async fn run(server: Option<&str>, offline: bool) -> Result<Value> {
     let snapshot = Snapshot::read();
-    let login = Credentials::load();
+    // Every check is about the sign-in of the snapshot. Without one, the login is read on its own.
+    let login = match &snapshot {
+        Ok(snapshot) => snapshot.login().clone(),
+        Err(_) => Credentials::load(),
+    };
     let token = env::var_os("GEARUP_TOKEN").is_some();
     let session = snapshot.as_ref().ok().and_then(|s| s.session(None).ok()?);
     let pin = snapshot.as_ref().ok().and_then(Snapshot::saved_origin);
@@ -126,7 +130,11 @@ fn credentials_check(login: &Stored, token: bool) -> Check {
             return Check::failed(ID, reason, "Set HOME or GEARUP_CREDENTIALS_FILE");
         }
     };
-    let exists = path.exists();
+    // As it was when the login was read, which may be gone by now.
+    let exists = match login {
+        Ok(login) => login.is_some(),
+        Err(_) => path.exists(),
+    };
     let mode = mode(&path);
     let check = if mode.is_some_and(|mode| mode & 0o077 != 0) {
         Check::new(ID, Status::Fail, "Other users can open the stored login")
