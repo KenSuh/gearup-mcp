@@ -17,7 +17,7 @@ use quick_xml::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Cursor, Read, Write},
     ops::Range,
 };
@@ -72,13 +72,27 @@ fn unpack(bytes: &[u8]) -> Result<Parts> {
     }
     zip.validate_header_consistency()?;
     let mut parts = Parts::new();
+    let mut paths = HashSet::new();
     let mut remaining = MAX_TOTAL;
     for i in 0..zip.len() {
+        // Checked before a decoder is made, whichever ones the ZIP library was built with.
+        if !matches!(
+            zip.by_index_data(i)?.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(InvalidPackage);
+        }
         let mut entry = zip.by_index(i)?;
         let name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| InvalidPackage)?
             .to_owned();
-        if !valid_path(&name) || entry.is_symlink() || entry.encrypted() {
+        // Office programs ignore case, so they would see two such entries as the same part.
+        let path = name.strip_suffix('/').unwrap_or(&name);
+        if !valid_path(&name)
+            || !paths.insert(path.to_ascii_lowercase())
+            || entry.is_symlink()
+            || entry.encrypted()
+        {
             return Err(InvalidPackage);
         }
         let size = entry.size();

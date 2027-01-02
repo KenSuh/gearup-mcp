@@ -1,6 +1,6 @@
 use crate::{
     contract::Result,
-    detect_placement_collisions,
+    detect_placement_collisions, raster_size,
     render::{rasterize, KOREAN_FONTS},
     render_overlay_svg, validate_geometry, validate_placements_in_boundary, vectorize_raster,
     FloorPlanError::{Invalid, Limit},
@@ -8,11 +8,19 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use resvg::usvg;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 pub const MAX_REQUEST_BYTES: usize = 48 * 1024 * 1024;
+
+/// Reads an optional number that is there. Together with `#[serde(default)]` only a missing field is
+/// `None`, and `null` is refused like anything else that is not a number.
+pub fn given_number<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error> {
+    f64::deserialize(deserializer).map(Some)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -38,10 +46,10 @@ enum Request {
     },
     VectorizeRaster {
         bytes_base64: String,
-        #[serde(rename = "widthMm")]
-        width_mm: f64,
-        #[serde(rename = "depthMm")]
-        depth_mm: f64,
+        #[serde(rename = "widthMm", default, deserialize_with = "given_number")]
+        width_mm: Option<f64>,
+        #[serde(rename = "depthMm", default, deserialize_with = "given_number")]
+        depth_mm: Option<f64>,
     },
     RenderOverlaySvg(RenderRequest),
     RenderOverlayPng(RenderRequest),
@@ -123,7 +131,16 @@ fn dispatch(input: &str) -> Result<Value> {
             let data = STANDARD
                 .decode(bytes_base64)
                 .map_err(|_| Invalid("base64"))?;
-            Ok(json!({"svg":vectorize_raster(&data,width_mm,depth_mm)?}))
+            // An image does not tell how large the room is, so without that size it stays in pixels.
+            let (width, depth, unit) = match (width_mm, depth_mm) {
+                (Some(width), Some(depth)) => (width, depth, "mm"),
+                (None, None) => {
+                    let (width, height) = raster_size(&data)?;
+                    (width.into(), height.into(), "px")
+                }
+                _ => return Err(Invalid("widthMm and depthMm must be given together")),
+            };
+            Ok(json!({"svg":vectorize_raster(&data, width, depth)?,"unit":unit}))
         }
         Request::RenderOverlaySvg(q) | Request::RenderOverlayPng(q) => {
             let plan = validate_geometry(&q.geometry)?;
@@ -149,4 +166,43 @@ pub fn handle_json_request(input: &str) -> String {
         Err(e) => json!({"ok":false,"error":e.to_string()}),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An 8 x 6 pixel PNG with an L-shaped wall.
+    const L_SHAPE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAAAAADbboAnAAAAFklEQVR4nGP4DwUM/xkYMBkggMyAAgCcwx/hrEAcqgAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_size_is_two_numbers_or_absent() {
+        let vectorize = |mut request: Value| -> Value {
+            request["op"] = json!("vectorize_raster");
+            request["bytes_base64"] = json!(L_SHAPE);
+            serde_json::from_str(&handle_json_request(&request.to_string())).unwrap()
+        };
+        for (size, unit) in [
+            (json!({}), "px"),
+            (json!({"widthMm":8000,"depthMm":6000.5}), "mm"),
+        ] {
+            let reply = vectorize(size);
+            assert_eq!(reply["result"]["unit"], unit, "{reply}");
+        }
+        for size in [
+            json!({"widthMm":8000}),
+            json!({"depthMm":6000}),
+            json!({"widthMm":null}),
+            json!({"depthMm":null}),
+            json!({"widthMm":null,"depthMm":null}),
+            json!({"widthMm":8000,"depthMm":null}),
+            json!({"widthMm":null,"depthMm":6000}),
+            json!({"widthMm":"8000","depthMm":6000}),
+            json!({"widthMm":0,"depthMm":6000}),
+            json!({"widthMm":-1,"depthMm":6000}),
+        ] {
+            let reply = vectorize(size.clone());
+            assert_eq!(reply["ok"], false, "{size} {reply}");
+        }
+    }
 }

@@ -325,3 +325,41 @@ fn l_shape_contours_for_png_and_jpeg() {
     }
     assert!(vectorize_raster(b"bad", 1., 1.).is_err());
 }
+
+/// Without the size of the room the drawing is in pixels. Half a size is a mistake.
+#[test]
+fn a_raster_needs_both_sizes_or_none() {
+    let mut png = Cursor::new(Vec::new());
+    let wall = |x: u32, y: u32| (10..70).contains(&x) && (10..15).contains(&y);
+    RgbImage::from_fn(80, 60, |x, y| Rgb([if wall(x, y) { 0 } else { 255 }; 3]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let request = |size: Value| {
+        let mut request =
+            json!({"op":"vectorize_raster","bytes_base64":STANDARD.encode(png.get_ref())});
+        for (key, value) in size.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        request
+    };
+    for (size, unit, view_box) in [
+        (json!({}), "px", "0 0 80 60"),
+        (
+            json!({"widthMm":8000,"depthMm":6000}),
+            "mm",
+            "0 0 8000 6000",
+        ),
+    ] {
+        let result = success(request(size));
+        assert_eq!(result["unit"], unit);
+        let svg = result["svg"].as_str().unwrap();
+        assert!(svg.contains(&format!("viewBox=\"{view_box}\"")), "{svg}");
+    }
+    for size in [json!({"widthMm":8000}), json!({"depthMm":6000})] {
+        let reply = handle_json_request(&request(size).to_string());
+        assert!(
+            reply.contains("widthMm and depthMm must be given together"),
+            "{reply}"
+        );
+    }
+}

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -102,6 +103,206 @@ fn supplier_local_action_and_owner_filter() {
         ),
         json!({"valid":true,"errors":[]})
     );
+}
+
+/// An 8 x 6 pixel PNG with an L-shaped wall.
+const L_SHAPE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAAAAADbboAnAAAAFklEQVR4nGP4DwUM/xkYMBkggMyAAgCcwx/hrEAcqgAAAABJRU5ErkJggg==";
+
+#[test]
+fn demand_floorplan_action_runs_the_local_engine() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    let image = STANDARD.decode(L_SHAPE).unwrap();
+    fs::write(root.join("plan.png"), &image).unwrap();
+    fs::write(dir.join("outside.png"), &image).unwrap();
+    let local = |id: &str, engine: &str| {
+        let mut local = action(id, "low");
+        local["localEngineCapability"] = json!(engine);
+        local["binding"] = json!("local");
+        local["apiRoute"] = json!("LOCAL_RUST_ENGINE");
+        local
+    };
+    let id = "demand.application.vectorize";
+    sync(
+        dir,
+        manifest(vec![
+            local(id, "gearup-floorplan"),
+            local("demand.application.unknown", "gearup-unknown"),
+        ]),
+        0,
+    );
+    let cli = |id: &str, input: Value, code: i32| {
+        run(
+            dir,
+            &["actions", "run", id, "--input-json", &input.to_string()],
+            code,
+        )
+    };
+    for (input, unit, view_box) in [
+        (json!({}), "px", "0 0 8 6"),
+        (
+            json!({"widthMm":8000,"depthMm":6000}),
+            "mm",
+            "0 0 8000 6000",
+        ),
+    ] {
+        let mut input = input;
+        input["sourcePath"] = json!("root/plan.png");
+        let reply = cli(id, input, 0);
+        assert_eq!(reply["result"]["unit"], unit, "{reply}");
+        let svg = reply["result"]["svg"].as_str().unwrap();
+        assert!(svg.contains(&format!("viewBox=\"{view_box}\"")), "{svg}");
+        assert!(svg.contains("data-kind=\"boundary\""), "{svg}");
+    }
+    for (input, expected) in [
+        (
+            json!({"sourcePath":"root/plan.png","widthMm":8000}),
+            "FLOORPLAN_SIZE_INCOMPLETE",
+        ),
+        (
+            json!({"sourcePath":"root/plan.png","width_mm":8000}),
+            "INVALID_ACTION_INPUT",
+        ),
+        (
+            json!({"sourcePath":"root/plan.png","widthMm":null,"depthMm":null}),
+            "INVALID_ACTION_INPUT",
+        ),
+        (json!({}), "INVALID_ACTION_INPUT"),
+        (json!({"sourcePath":"missing.png"}), "INPUT_OPEN_FAILED"),
+    ] {
+        assert_eq!(cli(id, input, 1)["error"], expected);
+    }
+    assert_eq!(
+        cli("demand.application.unknown", json!({}), 1)["error"],
+        "UNKNOWN_LOCAL_ENGINE"
+    );
+
+    // MCP callers only reach files beneath GEARUP_FILE_ROOT.
+    let call = |path: &str| json!({"name":"gearup.run_action","arguments":{"actionId":id,"input":{"sourcePath":path}}});
+    let replies = stdio_calls(
+        gearup(dir).env("GEARUP_FILE_ROOT", &root),
+        vec![
+            call("plan.png"),
+            call("missing.png"),
+            call("../outside.png"),
+            call("/etc/passwd"),
+            call("/definitely-nonexistent-host-file-xyz"),
+        ],
+    );
+    assert_eq!(replies[0]["structuredContent"]["result"]["unit"], "px");
+    assert_eq!(
+        replies[1]["structuredContent"]["error"],
+        "INPUT_OPEN_FAILED"
+    );
+    // The answer does not tell whether a file outside the root exists.
+    for reply in &replies[2..] {
+        assert_eq!(reply["isError"], true);
+        assert_eq!(reply["structuredContent"]["error"], "PATH_OUTSIDE_ROOT");
+        assert_eq!(reply["structuredContent"], replies[2]["structuredContent"]);
+    }
+    // Links are refused even if they stay in the root.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", root.join("near")).unwrap();
+        std::os::unix::fs::symlink("plan.png", root.join("alias.png")).unwrap();
+        for reply in stdio_calls(
+            gearup(dir).env("GEARUP_FILE_ROOT", &root),
+            vec![call("near/plan.png"), call("alias.png")],
+        ) {
+            assert_eq!(reply["structuredContent"]["error"], "PATH_OUTSIDE_ROOT");
+        }
+    }
+    let replies = stdio_calls(
+        gearup(dir).env_remove("GEARUP_FILE_ROOT"),
+        vec![call("plan.png")],
+    );
+    assert_eq!(
+        replies[0]["structuredContent"]["error"],
+        "FILE_ROOT_REQUIRED"
+    );
+}
+
+#[test]
+fn an_editor_opens_at_a_base_revision() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut open = action("demand.editor.freecut.open", "low");
+    open["editorKind"] = json!("freecut");
+    open["interactiveOp"] = json!("open");
+    let opened = || rpc(json!({"sessionUrl":"https://gearup.kr/editor"}));
+    let (server, worker) = mock(vec![
+        signed(manifest(vec![open])),
+        opened(),
+        opened(),
+        opened(),
+        opened(),
+    ]);
+    run(dir, &["sync", "--server", &server, "--role", "demand"], 0);
+    let editor = ["editor", "open", "--kind", "freecut", "--resource-id", "42"];
+    for revision in [
+        &[][..],
+        &["--base-revision", "7"],
+        &["--base-revision", "r7"],
+    ] {
+        run(dir, &[&editor, revision].concat(), 0);
+    }
+    let inspect = [
+        "editor",
+        "inspect",
+        "--kind",
+        "freecut",
+        "--base-revision",
+        "7",
+    ];
+    assert_eq!(run(dir, &inspect, 2)["error"], "INVALID_ARGUMENTS");
+    let args = json!({"editorKind":"freecut","resourceId":"42","baseRevision":7});
+    let replies = stdio_calls(
+        &mut gearup(dir),
+        vec![json!({"name":"editor.open","arguments":args})],
+    );
+    assert_ne!(replies[0]["isError"], true, "{replies:?}");
+    let sent: Vec<Value> = worker.join().unwrap()[1..]
+        .iter()
+        .map(|(_, body)| serde_json::from_slice::<Value>(body).unwrap()["params"].clone())
+        .collect();
+    assert!(sent.iter().all(|call| call["name"] == "editor.open"));
+    assert_eq!(
+        sent[0]["arguments"],
+        json!({"editorKind":"freecut","resourceId":"42"})
+    );
+    assert_eq!(sent[1]["arguments"], args);
+    assert_eq!(sent[2]["arguments"]["baseRevision"], "r7");
+    assert_eq!(sent[3]["arguments"], args);
+}
+
+/// The results of these `tools/call` requests to a stdio MCP server for the demand role.
+fn stdio_calls(command: &mut Command, calls: Vec<Value>) -> Vec<Value> {
+    let mut child = command
+        .args(["mcp", "--role", "demand"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tx = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut answer = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    writeln!(tx, "{}", initialize()).unwrap();
+    answer();
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    writeln!(tx, "{ready}").unwrap();
+    let results = calls
+        .into_iter()
+        .map(|params| {
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params});
+            writeln!(tx, "{call}").unwrap();
+            answer()["result"].take()
+        })
+        .collect();
+    drop(tx);
+    assert!(child.wait().unwrap().success());
+    results
 }
 
 #[test]
@@ -212,6 +413,14 @@ fn mock_with(
     status: impl Fn(usize) -> &'static str + Send + 'static,
 ) -> (String, CapturedRequests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    mock_on(listener, responses, status)
+}
+
+fn mock_on(
+    listener: TcpListener,
+    responses: Vec<(&'static str, String)>,
+    status: impl Fn(usize) -> &'static str + Send + 'static,
+) -> (String, CapturedRequests) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let worker = thread::spawn(move || {
         let mut requests = Vec::new();
@@ -437,13 +646,13 @@ fn no_closed_taxonomy_in_rust_sources() {
 #[tokio::test]
 async fn presigned_transfers_are_separate_from_gateway() {
     use gearup_mcp_cli::remote_bridge::{download, upload};
-    let (url, worker) = mock(vec![
+    let (server, worker) = mock(vec![
         ("text/plain", String::new()),
         ("text/plain", "payload".into()),
     ]);
-    let url = format!("{url}/object?signature=mock");
-    upload(&url, b"payload".to_vec()).await.unwrap();
-    assert_eq!(download(&url).await.unwrap(), b"payload");
+    let url = format!("{server}/object?signature=mock");
+    upload(&server, &url, b"payload".to_vec()).await.unwrap();
+    assert_eq!(download(&server, &url).await.unwrap(), b"payload");
     let req = worker.join().unwrap();
     assert!(req[0].0.starts_with("PUT /object?signature=mock "));
     assert_eq!(req[0].1, b"payload");
@@ -1443,4 +1652,885 @@ fn errors_use_stderr_and_json_keeps_clap_details() {
 
 fn initialize() -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"surface","version":"1"}}})
+}
+
+/// The checks of a doctor report by their name.
+fn doctor(command: &mut Command, args: &[&str], code: i32) -> Value {
+    let out = command
+        .env_remove("GEARUP_SERVER")
+        .env_remove("GEARUP_CREDENTIALS_FILE")
+        .args(["doctor", "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    let text = [&out.stdout[..], &out.stderr[..]].concat();
+    let text = String::from_utf8_lossy(&text);
+    for secret in [
+        "fixture-secret",
+        "access-secret",
+        "refresh-secret",
+        "Bearer",
+    ] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let ids: Vec<_> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "credentials",
+            "token",
+            "file_root",
+            "session",
+            "remote",
+            "engines"
+        ]
+    );
+    assert_eq!(report["ok"], code == 0);
+    let mut by_id = json!({"status":report["status"]});
+    for check in checks {
+        let troubled = check["status"] == "warn" || check["status"] == "fail";
+        assert!(!troubled || check["remediation"].is_string(), "{check}");
+        by_id[check["id"].as_str().unwrap()] = check.clone();
+    }
+    by_id
+}
+
+/// Stores a login for `server` that ends at this second since 1970.
+fn store_login(dir: &Path, server: &str, ends: u64, refresh: Option<&str>) {
+    let path = dir.join("credentials.json");
+    let login = json!({"loginId":"login-1","server":server,"origin":server,
+        "tokenEndpoint":format!("{server}/token"),"clientId":"client",
+        "accessToken":"access-secret","refreshToken":refresh,"expiresAtEpochSecs":ends});
+    fs::write(&path, login.to_string()).unwrap();
+    #[cfg(unix)]
+    chmod(&path, 0o600);
+}
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+const FAR: u64 = 32_503_680_000;
+
+#[test]
+fn doctor_offline_reports_each_problem() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+
+    // Nothing is set up yet. That is no fault, and looking creates no file.
+    let report = doctor(&mut gearup(dir), &["--offline"], 0);
+    assert_eq!(report["status"], "warn");
+    for id in ["credentials", "token", "session"] {
+        assert_eq!(report[id]["status"], "warn", "{id}");
+    }
+    assert_eq!(report["remote"]["status"], "skipped");
+    assert_eq!(report["engines"]["status"], "pass", "{report}");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+
+    sync(dir, manifest(vec![]), 0);
+    let server = "http://127.0.0.1:1";
+    let with_token = |origin: Option<&str>| {
+        let mut cmd = gearup(dir);
+        cmd.env("GEARUP_TOKEN", "fixture-secret")
+            .env("GEARUP_FILE_ROOT", &root);
+        if let Some(origin) = origin {
+            cmd.env("GEARUP_TOKEN_ORIGIN", origin);
+        }
+        cmd
+    };
+    let report = doctor(&mut with_token(Some(server)), &["--offline"], 0);
+    for id in ["credentials", "token", "file_root", "session"] {
+        assert_eq!(report[id]["status"], "pass", "{report}");
+    }
+    assert!(report["session"]["details"]["manifestSha256"].is_string());
+    for (origin, expected) in [
+        (None, "TOKEN_ORIGIN_REQUIRED"),
+        (Some("https://gearup.kr"), "TOKEN_ORIGIN_MISMATCH"),
+        (Some("https://user:fixture-secret@gearup.kr"), "UNSAFE_URL"),
+    ] {
+        let report = doctor(&mut with_token(origin), &["--offline"], 1);
+        assert_eq!(report["token"]["status"], "fail");
+        assert_eq!(report["token"]["summary"], expected);
+    }
+
+    // The stored login, alone and next to GEARUP_TOKEN.
+    for (ends, refresh, code, expected) in [
+        (FAR, None, 0, "pass"),
+        (1, Some("refresh-secret"), 0, "warn"),
+        (1, None, 1, "fail"),
+    ] {
+        store_login(dir, server, ends, refresh);
+        let report = doctor(&mut gearup(dir), &["--offline"], code);
+        assert_eq!(report["credentials"]["status"], "pass");
+        assert_eq!(report["token"]["status"], expected, "{report}");
+        // It was synced before this login existed.
+        assert_eq!(report["session"]["status"], "warn");
+    }
+    let report = doctor(&mut with_token(Some(server)), &["--offline"], 0);
+    assert_eq!(report["token"]["status"], "warn");
+    let report = doctor(
+        gearup(dir).env("GEARUP_FILE_ROOT", dir.join("missing")),
+        &["--offline"],
+        1,
+    );
+    assert_eq!(report["file_root"]["summary"], "INVALID_FILE_ROOT");
+
+    #[cfg(unix)]
+    {
+        store_login(dir, server, FAR, None);
+        chmod(&dir.join("credentials.json"), 0o644);
+        let report = doctor(&mut gearup(dir), &["--offline"], 1);
+        assert_eq!(report["credentials"]["status"], "fail");
+        assert_eq!(report["credentials"]["details"]["mode"], "0644");
+    }
+    fs::write(dir.join("credentials.json"), "access-secret").unwrap();
+    #[cfg(unix)]
+    chmod(&dir.join("credentials.json"), 0o600);
+    let report = doctor(&mut gearup(dir), &["--offline"], 1);
+    assert_eq!(report["credentials"]["summary"], "INVALID_CREDENTIALS");
+    fs::remove_file(dir.join("credentials.json")).unwrap();
+
+    // An edited manifest no longer has the digest that was saved with it.
+    let path = dir.join("session.json");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace("agent_local", "agent_locax")).unwrap();
+    let report = doctor(&mut gearup(dir), &["--offline"], 1);
+    assert_eq!(report["session"]["summary"], "MANIFEST_SHA256_MISMATCH");
+}
+
+#[test]
+fn doctor_asks_the_server_without_changing_anything() {
+    let who = |kcp: bool, roles: Value| {
+        let body = json!({"sub":"s","kcpVerified":kcp,"defaultRole":null,
+            "roleSelectionRequired":false,"roles":roles});
+        ("application/json", body.to_string())
+    };
+    let company =
+        json!([{"role":"demand","companies":[{"tenantId":"7","access":"owner","label":"A"}]}]);
+    for (kcp, roles, code, expected) in [
+        (true, company.clone(), 0, "pass"),
+        (false, company, 0, "warn"),
+        (true, json!([]), 1, "fail"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let (server, worker) = mock(vec![who(kcp, roles)]);
+        store_login(tmp.path(), &server, FAR, None);
+        let report = doctor(&mut gearup(tmp.path()), &["--server", &server], code);
+        assert_eq!(report["remote"]["status"], expected, "{report}");
+        let requests = worker.join().unwrap();
+        let head = requests[0].0.to_lowercase();
+        assert!(head.starts_with("get /api/mcp/whoami "), "{head}");
+        assert!(head.contains("authorization: bearer access-secret"));
+    }
+
+    // An ended login is reported and not renewed, which would replace the file.
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let refused = vec![("application/json", "{}".to_owned())];
+    let (server, worker) = mock_with(refused, |_| "401 Unauthorized");
+    store_login(dir, &server, 1, Some("refresh-secret"));
+    let before = fs::read(dir.join("credentials.json")).unwrap();
+    let report = doctor(&mut gearup(dir), &["--server", &server], 0);
+    assert_eq!(report["remote"]["status"], "warn", "{report}");
+    assert_eq!(worker.join().unwrap().len(), 1);
+    assert_eq!(fs::read(dir.join("credentials.json")).unwrap(), before);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+
+    // The gateway's own words could repeat the token, so only its code is shown.
+    let echo = json!({"error":{"code":-32001,"message":"Bearer access-secret","data":null}});
+    let echo = vec![("application/json", echo.to_string())];
+    let (server, worker) = mock_with(echo, |_| "403 Forbidden");
+    store_login(dir, &server, FAR, None);
+    let report = doctor(&mut gearup(dir), &["--server", &server], 1);
+    assert_eq!(report["remote"]["summary"], "GATEWAY_ERROR (-32001)");
+    worker.join().unwrap();
+
+    // Nobody listens on this port.
+    let report = doctor(&mut gearup(dir), &["--server", "http://127.0.0.1:1"], 1);
+    assert_eq!(report["remote"]["summary"], "NETWORK_ERROR");
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn a_file_in_an_answer_is_verified_and_saved() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let pdf = b"%PDF-1.7 content";
+    let answer = |change: Value| {
+        let mut file = json!({"fileName":"../견적.pdf","mimeType":"application/pdf",
+            "byteSize":pdf.len(),"sha256":digest(pdf),"contentBase64":STANDARD.encode(pdf)});
+        for (key, value) in change.as_object().unwrap() {
+            file[key] = value.clone();
+        }
+        rpc(file)
+    };
+    let other = "0".repeat(64);
+    let (server, worker) = mock(vec![
+        signed(manifest(vec![action("demand.studio.read", "read")])),
+        answer(json!({})),
+        answer(json!({"sha256":other})),
+        answer(json!({"byteSize":3})),
+        answer(json!({"contentBase64":"%%%"})),
+        answer(json!({"sha256":null})),
+        rpc(json!({"answer":42})),
+        answer(json!({})),
+    ]);
+    run(dir, &["sync", "--server", &server, "--role", "demand"], 0);
+    let save = |out: &str, code: i32| {
+        let args = [
+            "actions",
+            "run",
+            "demand.studio.read",
+            "--input-json",
+            "{}",
+            "--out",
+            out,
+        ];
+        run(dir, &args, code)
+    };
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with("session.json"))
+            .collect();
+        names.sort();
+        names
+    };
+    let saved = save("quote.pdf", 0);
+    assert_eq!(fs::read(dir.join("quote.pdf")).unwrap(), pdf);
+    assert!(saved["savedPath"].as_str().unwrap().ends_with("quote.pdf"));
+    // The name from the server is only told, never used as a path.
+    assert_eq!(saved["fileName"], "../견적.pdf");
+    assert_eq!(saved["sha256"], digest(pdf));
+    assert_eq!(saved["byteSize"], pdf.len());
+    assert!(saved["contentBase64"].is_null());
+
+    // A file that is already there survives a broken answer.
+    fs::write(dir.join("quote.pdf"), "old").unwrap();
+    for expected in [
+        "FILE_SHA256_MISMATCH",
+        "FILE_SIZE_MISMATCH",
+        "INVALID_FILE_RESPONSE",
+        "INVALID_FILE_RESPONSE",
+    ] {
+        assert_eq!(save("quote.pdf", 1)["error"], expected);
+        assert_eq!(fs::read(dir.join("quote.pdf")).unwrap(), b"old");
+        assert_eq!(names(), ["quote.pdf"]);
+    }
+    let none = save("none.pdf", 1);
+    assert_eq!(none["error"], "NO_FILE_IN_RESPONSE");
+    assert_eq!(none["result"]["answer"], 42);
+    assert_eq!(names(), ["quote.pdf"]);
+
+    // The rest is refused before anything is sent. The server has one answer left for the end.
+    fs::create_dir_all(dir.join("root/inside")).unwrap();
+    assert_eq!(save("root", 1)["error"], "OUTPUT_PATH_REFUSED");
+    assert_eq!(
+        save("missing/a.pdf", 1)["error"],
+        "OUTPUT_DIRECTORY_MISSING"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("quote.pdf", dir.join("link")).unwrap();
+        symlink("nothing", dir.join("dangling")).unwrap();
+        symlink("..", dir.join("root/up")).unwrap();
+        for link in ["link", "dangling"] {
+            assert_eq!(save(link, 1)["error"], "OUTPUT_PATH_REFUSED");
+        }
+        assert!(!dir.join("nothing").exists());
+        // A link further up is refused as well, also without GEARUP_FILE_ROOT.
+        symlink("root", dir.join("linked")).unwrap();
+        for path in ["linked/a.pdf", "linked/inside/a.pdf", "root/up/a.pdf"] {
+            assert_eq!(save(path, 1)["error"], "OUTPUT_PATH_REFUSED", "{path}");
+        }
+        assert!(!dir.join("root/a.pdf").exists() && !dir.join("a.pdf").exists());
+    }
+    let confined = |out: &str, code: i32| {
+        let output = gearup(dir)
+            .env("GEARUP_FILE_ROOT", dir.join("root"))
+            .args(["actions", "run", "demand.studio.read", "--input-json", "{}"])
+            .args(["--json", "--out", out])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    for out in ["../a.pdf", "/tmp/a.pdf", "inside/../../a.pdf"] {
+        assert_eq!(confined(out, 1)["error"], "PATH_OUTSIDE_ROOT");
+    }
+    #[cfg(unix)]
+    assert_eq!(confined("up/a.pdf", 1)["error"], "PATH_OUTSIDE_ROOT");
+    confined("inside/a.pdf", 0);
+    assert_eq!(fs::read(dir.join("root/inside/a.pdf")).unwrap(), pdf);
+    assert_eq!(worker.join().unwrap().len(), 8);
+}
+
+#[test]
+fn local_files_are_attached_to_an_input() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut strict = action("demand.studio.strict", "low");
+    strict["inputSchema"] = json!({"type":"object","properties":{"file":{"anyOf":[
+        {"type":"object","properties":{"fileName":{},"mimeType":{},"contentBase64":{}},
+            "additionalProperties":false}]}}});
+    let (server, worker) = mock(vec![
+        signed(manifest(vec![action("demand.studio.send", "low"), strict])),
+        rpc(json!({"sent":true})),
+        rpc(json!({"sent":true})),
+        rpc(json!({"sent":true})),
+    ]);
+    run(dir, &["sync", "--server", &server, "--role", "demand"], 0);
+    let png = STANDARD.decode(L_SHAPE).unwrap();
+    fs::write(dir.join("plan=1.png"), &png).unwrap();
+    fs::write(dir.join("memo.txt"), "메모").unwrap();
+    fs::write(dir.join("empty.txt"), "").unwrap();
+    fs::create_dir_all(dir.join("root")).unwrap();
+    fs::write(dir.join("root/in.png"), &png).unwrap();
+    const LIMIT: usize = 5 * 1024 * 1024;
+    fs::write(dir.join("full.txt"), vec![b'a'; LIMIT]).unwrap();
+    fs::write(dir.join("large.txt"), vec![b'a'; LIMIT + 1]).unwrap();
+    let send = |id: &str, files: &[&str], code: i32| {
+        let mut args = vec![
+            "actions",
+            "run",
+            id,
+            "--input-json",
+            r#"{"note":"n","data":{"a":1}}"#,
+        ];
+        for file in files {
+            args.extend(["--attach", file]);
+        }
+        run(dir, &args, code)
+    };
+    let id = "demand.studio.send";
+    send(id, &["data.photo=plan=1.png", "files.0=memo.txt"], 0);
+    send("demand.studio.strict", &["file=plan=1.png"], 0);
+    send(id, &["file=full.txt"], 0);
+
+    for (file, expected) in [
+        ("file=large.txt", "ATTACHMENT_TOO_LARGE"),
+        ("file=empty.txt", "ATTACHMENT_EMPTY"),
+        ("file=missing.txt", "INPUT_OPEN_FAILED"),
+        ("file=root", "ATTACHMENT_REFUSED"),
+        ("file", "INVALID_ATTACHMENT"),
+        ("file=", "INVALID_ATTACHMENT"),
+        ("=memo.txt", "INVALID_ATTACHMENT_PATH"),
+        ("__proto__.file=memo.txt", "INVALID_ATTACHMENT_PATH"),
+        ("data..file=memo.txt", "INVALID_ATTACHMENT_PATH"),
+        ("note.file=memo.txt", "INVALID_ATTACHMENT_PATH"),
+        ("note=memo.txt", "ATTACHMENT_CONFLICT"),
+    ] {
+        assert_eq!(send(id, &[file], 1)["error"], expected, "{file}");
+    }
+    let twice = send(id, &["file=memo.txt", "file=memo.txt"], 1);
+    assert_eq!(twice["error"], "ATTACHMENT_CONFLICT");
+    let confined = |file: &str| {
+        let output = gearup(dir)
+            .env("GEARUP_FILE_ROOT", dir.join("root"))
+            .args(["actions", "run", id, "--input-json", "{}", "--json"])
+            .args(["--attach", &format!("file={file}")])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone()
+    };
+    assert_eq!(confined("../memo.txt"), "PATH_OUTSIDE_ROOT");
+    assert_eq!(confined("/etc/passwd"), "PATH_OUTSIDE_ROOT");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("memo.txt", dir.join("link.txt")).unwrap();
+        symlink("in.png", dir.join("root/link.png")).unwrap();
+        let linked = send(id, &["file=link.txt"], 1);
+        assert_eq!(linked["error"], "ATTACHMENT_REFUSED");
+        assert_eq!(confined("link.png"), "PATH_OUTSIDE_ROOT");
+        // A link further up is refused as well, with and without a root.
+        fs::create_dir(dir.join("root/sub")).unwrap();
+        fs::write(dir.join("root/sub/in.png"), &png).unwrap();
+        symlink("root", dir.join("linked")).unwrap();
+        symlink("sub", dir.join("root/linked")).unwrap();
+        for path in ["linked/in.png", "linked/sub/in.png", "root/linked/in.png"] {
+            let refused = send(id, &[&format!("file={path}")], 1);
+            assert_eq!(refused["error"], "ATTACHMENT_REFUSED", "{path}");
+        }
+        assert_eq!(confined("linked/in.png"), "PATH_OUTSIDE_ROOT");
+    }
+
+    let requests = worker.join().unwrap();
+    let input = |i: usize| {
+        let body: Value = serde_json::from_slice(&requests[i].1).unwrap();
+        body["params"]["arguments"]["input"].clone()
+    };
+    let file = |name: &str, mime: &str, bytes: &[u8]| {
+        json!({"fileName":name,"mimeType":mime,"byteSize":bytes.len(),
+            "sha256":digest(bytes),"contentBase64":STANDARD.encode(bytes)})
+    };
+    let photo = file("plan=1.png", "image/png", &png);
+    let memo = file("memo.txt", "text/plain", "메모".as_bytes());
+    assert_eq!(
+        input(1),
+        json!({"note":"n","data":{"a":1,"photo":photo},"files":[memo]})
+    );
+    // This action's schema knows no size and digest, so the gateway would refuse them.
+    assert_eq!(
+        input(2)["file"],
+        json!({"fileName":"plan=1.png","mimeType":"image/png","contentBase64":L_SHAPE})
+    );
+    assert_eq!(input(3)["file"]["byteSize"], LIMIT);
+    // The other limit of the gateway. The file that is one byte larger never got there.
+    let base64 = input(3)["file"]["contentBase64"].as_str().unwrap().len();
+    assert!(base64 <= 7_000_000, "{base64}");
+    assert_eq!(requests.len(), 4);
+}
+
+/// Stands in for the browser launcher, so no real browser opens.
+#[cfg(unix)]
+#[test]
+fn an_editor_page_opens_only_on_the_same_origin() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut open = action("demand.editor.freecut.open", "low");
+    open["editorKind"] = json!("freecut");
+    open["interactiveOp"] = json!("open");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let good = format!("{origin}/mcp/demand?editor=a.b&delegatedWorkspaceId=w%3A1");
+    let refused = [
+        (
+            format!("http://localhost:{port}/e"),
+            "EDITOR_ORIGIN_MISMATCH",
+        ),
+        (
+            format!("https://127.0.0.1:{port}/e"),
+            "EDITOR_ORIGIN_MISMATCH",
+        ),
+        ("http://127.0.0.1:1/e".to_owned(), "EDITOR_ORIGIN_MISMATCH"),
+        ("https://gearup.kr/e".to_owned(), "EDITOR_ORIGIN_MISMATCH"),
+        ("http://gearup.kr/e".to_owned(), "UNSAFE_URL"),
+        (format!("http://user:pw@127.0.0.1:{port}/e"), "UNSAFE_URL"),
+        ("file:///etc/passwd".to_owned(), "INVALID_URL"),
+        ("javascript:alert(1)".to_owned(), "INVALID_URL"),
+    ];
+    let session = |url: &str| rpc(json!({"sessionUrl":url}));
+    let mut answers = vec![session(&good), session(&good), session(&good)];
+    answers.extend(refused.iter().map(|(url, _)| session(url)));
+    let (server, worker) = mock_on(listener, answers, |_| "200 OK");
+    assert_eq!(server, origin);
+    fs::write(dir.join("m.json"), manifest(vec![open]).to_string()).unwrap();
+    let sync = ["sync", "--server", &server, "--manifest-file", "m.json"];
+    run(dir, &sync, 0);
+
+    let (bin, log) = (dir.join("bin"), dir.join("opened"));
+    fs::create_dir(&bin).unwrap();
+    for name in ["open", "xdg-open"] {
+        fs::write(
+            bin.join(name),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OPENED\"\n",
+        )
+        .unwrap();
+        chmod(&bin.join(name), 0o755);
+    }
+    let edit = |open: &[&str], code: i32| {
+        let output = gearup(dir)
+            .env("PATH", &bin)
+            .env("OPENED", &log)
+            .args([
+                "editor",
+                "open",
+                "--kind",
+                "freecut",
+                "--resource-id",
+                "42",
+                "--json",
+            ])
+            .args(open)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert!(edit(&[], 0)["opened"].is_null());
+    // The same tool over MCP has no such switch.
+    let arguments = json!({"editorKind":"freecut","resourceId":"42"});
+    let mut command = gearup(dir);
+    command.env("PATH", &bin).env("OPENED", &log);
+    let call = json!({"name":"editor.open","arguments":arguments});
+    let reply = stdio_calls(&mut command, vec![call]);
+    assert_eq!(reply[0]["structuredContent"]["sessionUrl"], good);
+    assert!(!log.exists());
+
+    assert_eq!(edit(&["--open"], 0)["opened"], true);
+    assert_eq!(fs::read_to_string(&log).unwrap(), format!("{good}\n"));
+    fs::remove_file(&log).unwrap();
+    for (url, expected) in &refused {
+        assert_eq!(edit(&["--open"], 1)["error"], *expected, "{url}");
+    }
+    assert!(!log.exists());
+    worker.join().unwrap();
+}
+
+/// The whole answers to these requests from a stdio MCP server.
+fn stdio_requests(command: &mut Command, requests: Vec<(&str, Value)>) -> Vec<Value> {
+    stdio_requests_as(command, &[], requests)
+}
+
+fn stdio_requests_as(
+    command: &mut Command,
+    options: &[&str],
+    requests: Vec<(&str, Value)>,
+) -> Vec<Value> {
+    let mut child = command
+        .arg("mcp")
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tx = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut answer = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    writeln!(tx, "{}", initialize()).unwrap();
+    let mut answers = vec![answer()];
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    writeln!(tx, "{ready}").unwrap();
+    for (method, params) in requests {
+        let request = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params});
+        writeln!(tx, "{request}").unwrap();
+        answers.push(answer());
+    }
+    drop(tx);
+    assert!(child.wait().unwrap().success());
+    answers
+}
+
+#[test]
+fn resources_and_prompts_come_from_the_gateway() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let uri = "gearup://manuals/demand";
+    let exchanges = [
+        (
+            "resources/list",
+            json!({"cursor":"p2"}),
+            json!({"resources":[{"uri":uri,"name":"manual"}],"nextCursor":"p3"}),
+        ),
+        (
+            "resources/templates/list",
+            json!({}),
+            json!({"resourceTemplates":[{"uriTemplate":"gearup://manuals/{role}","name":"manuals"}]}),
+        ),
+        (
+            "resources/read",
+            json!({"uri":uri}),
+            json!({"contents":[{"uri":uri,"mimeType":"text/markdown","text":"# 안내"}]}),
+        ),
+        (
+            "prompts/list",
+            json!({}),
+            json!({"prompts":[{"name":"apply","arguments":[{"name":"id","required":true}]}]}),
+        ),
+        (
+            "prompts/get",
+            json!({"name":"apply","arguments":{"id":"7"}}),
+            json!({"messages":[{"role":"user","content":{"type":"text","text":"신청"}}]}),
+        ),
+    ];
+    let error = |code: i64, message: &str| {
+        let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":code,"message":message}});
+        ("application/json", error.to_string())
+    };
+    let mut answers = vec![signed(manifest(vec![]))];
+    for (_, _, result) in &exchanges {
+        let answer = json!({"jsonrpc":"2.0","id":1,"result":result});
+        answers.push(("application/json", answer.to_string()));
+    }
+    answers.extend([
+        error(-32002, "RESOURCE_NOT_FOUND"),
+        error(-32601, "METHOD_NOT_FOUND"),
+        error(-32601, "METHOD_NOT_FOUND"),
+        (
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned(),
+        ),
+    ]);
+    let (server, worker) = mock(answers);
+    let with_token = || {
+        let mut cmd = gearup(dir);
+        cmd.env("GEARUP_TOKEN", "fixture-secret")
+            .env("GEARUP_TOKEN_ORIGIN", &server);
+        cmd
+    };
+    let synced = with_token()
+        .args(["sync", "--server", &server, "--role", "demand"])
+        .args(["--company", "7", "--json"])
+        .output()
+        .unwrap();
+    assert!(synced.status.success(), "{synced:?}");
+
+    let mut requests: Vec<_> = exchanges
+        .iter()
+        .map(|(method, params, _)| (*method, params.clone()))
+        .collect();
+    requests.extend([
+        ("resources/read", json!({"uri":"gearup://none"})),
+        ("prompts/list", json!({})),
+        ("prompts/get", json!({"name":"none"})),
+        ("resources/read", json!({"uri":uri})),
+    ]);
+    let replies = stdio_requests(&mut with_token(), requests);
+    for kind in ["tools", "resources", "prompts"] {
+        assert!(replies[0]["result"]["capabilities"][kind].is_object());
+    }
+    for ((method, _, result), reply) in exchanges.iter().zip(&replies[1..]) {
+        assert_eq!(reply["result"], *result, "{method}");
+    }
+    assert_eq!(replies[6]["error"]["code"], -32002);
+    assert_eq!(replies[6]["error"]["message"], "RESOURCE_NOT_FOUND");
+    // A gateway that does not know the method has nothing to list, but still cannot get a prompt.
+    assert_eq!(replies[7]["result"], json!({"prompts":[]}));
+    assert_eq!(replies[8]["error"]["code"], -32601);
+    assert_eq!(replies[9]["error"]["message"], "INVALID_RPC");
+
+    let sent = worker.join().unwrap();
+    for ((method, params, _), (head, body)) in exchanges.iter().zip(&sent[1..]) {
+        let head = head.to_lowercase();
+        assert!(head.starts_with("post /mcp/demand "), "{head}");
+        assert!(head.contains("authorization: bearer fixture-secret"));
+        assert!(head.contains("x-gearup-active-tenant: 7"));
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["method"], *method);
+        assert_eq!(body["params"], *params);
+    }
+}
+
+/// Only an accepted request can tell that the method does not exist. A refused one with the same
+/// code is not an empty list.
+#[test]
+fn a_refused_list_is_not_an_empty_list() {
+    let lists = ["resources/list", "resources/templates/list", "prompts/list"];
+    for (status, fails) in [
+        ("200 OK", false),
+        ("401 Unauthorized", true),
+        ("403 Forbidden", true),
+        ("404 Not Found", true),
+        ("500 Internal Server Error", true),
+    ] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let error = json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32601,"message":"GATEWAY_WORDS"}});
+        let answers = vec![("application/json", error.to_string()); lists.len()];
+        let (server, worker) = mock_with(answers, move |_| status);
+        fs::write(dir.join("m.json"), manifest(vec![]).to_string()).unwrap();
+        let sync = ["sync", "--server", &server, "--manifest-file", "m.json"];
+        run(dir, &sync, 0);
+        let mut command = gearup(dir);
+        command
+            .env("GEARUP_TOKEN", "fixture-secret")
+            .env("GEARUP_TOKEN_ORIGIN", &server);
+        let requests = lists.iter().map(|method| (*method, json!({}))).collect();
+        let replies = stdio_requests(&mut command, requests);
+        for (method, reply) in lists.iter().zip(&replies[1..]) {
+            if fails {
+                assert!(reply["result"].is_null(), "{status} {method} {reply}");
+                assert_eq!(reply["error"]["message"], "GATEWAY_WORDS");
+                // Not the code that clients take for a method that is not there.
+                assert_eq!(reply["error"]["code"], -32603, "{status} {method}");
+            } else {
+                let list = reply["result"].as_object().unwrap();
+                assert!(list.values().any(|v| *v == json!([])), "{method} {reply}");
+            }
+        }
+        assert_eq!(worker.join().unwrap().len(), lists.len());
+    }
+}
+
+/// Guard of R1-C4. An accepted answer has either a result or an error. One with both is broken, and
+/// its code for a missing method must not turn it into an empty list.
+#[test]
+fn a_list_with_a_result_and_an_error_is_refused() {
+    let lists = [
+        ("resources/list", "resources"),
+        ("resources/templates/list", "resourceTemplates"),
+        ("prompts/list", "prompts"),
+    ];
+    let missing = json!({"code":-32601,"message":"GATEWAY_WORDS"});
+    for (result, error) in [
+        (Some(json!({})), Some(missing.clone())),
+        (Some(Value::Null), Some(missing)),
+        (Some(json!({})), Some(Value::Null)),
+        (None, Some(Value::Null)),
+        (None, None),
+    ] {
+        for stream in [false, true] {
+            let tmp = tempdir().unwrap();
+            let dir = tmp.path();
+            let answer = |(_, key): &(&str, &str)| {
+                let mut answer = json!({"jsonrpc":"2.0","id":1});
+                if let Some(result) = &result {
+                    answer["result"] = result.clone();
+                    if result.is_object() {
+                        answer["result"][key] = json!([]);
+                    }
+                }
+                if let Some(error) = &error {
+                    answer["error"] = error.clone();
+                }
+                if stream {
+                    ("text/event-stream", format!("data: {answer}\n\n"))
+                } else {
+                    ("application/json", answer.to_string())
+                }
+            };
+            let (server, worker) = mock(lists.iter().map(answer).collect());
+            fs::write(dir.join("m.json"), manifest(vec![]).to_string()).unwrap();
+            let sync = ["sync", "--server", &server, "--manifest-file", "m.json"];
+            run(dir, &sync, 0);
+            let requests = lists.iter().map(|(method, _)| (*method, json!({})));
+            let replies = stdio_requests(&mut gearup(dir), requests.collect());
+            for reply in &replies[1..] {
+                assert!(reply["result"].is_null(), "{result:?} {error:?} {reply}");
+                assert_eq!(reply["error"]["code"], -32603, "{reply}");
+                assert_eq!(reply["error"]["message"], "INVALID_RPC");
+            }
+            assert_eq!(worker.join().unwrap().len(), lists.len());
+        }
+    }
+}
+
+#[test]
+fn resources_and_prompts_need_a_session_of_the_same_role() {
+    let all = || {
+        vec![
+            ("resources/list", json!({})),
+            ("resources/templates/list", json!({})),
+            ("resources/read", json!({"uri":"gearup://me/context"})),
+            ("prompts/list", json!({})),
+            ("prompts/get", json!({"name":"apply"})),
+        ]
+    };
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    for reply in &stdio_requests(gearup(dir).env_remove("GEARUP_SERVER"), all())[1..] {
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert_eq!(reply["error"]["message"], "SYNC_REQUIRED");
+        assert_eq!(reply["error"]["data"]["error"], "SYNC_REQUIRED");
+        assert!(reply["error"]["data"]["detail"].is_string());
+    }
+    sync(dir, manifest(vec![]), 0);
+    // The token belongs to another origin, so nothing is sent.
+    let mut moved = gearup(dir);
+    moved
+        .env("GEARUP_TOKEN", "fixture-secret")
+        .env("GEARUP_TOKEN_ORIGIN", "https://gearup.kr");
+    for reply in &stdio_requests(&mut moved, all())[1..] {
+        assert_eq!(reply["error"]["message"], "TOKEN_ORIGIN_MISMATCH");
+        assert!(!reply.to_string().contains("fixture-secret"));
+    }
+    let path = dir.join("session.json");
+    let mut session: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    session["role"] = json!("admin");
+    session["manifest"]["document"]["role"] = json!("admin");
+    session["manifest"]["sha256"] = json!(digest(
+        session["manifest"]["document"].to_string().as_bytes()
+    ));
+    fs::write(&path, session.to_string()).unwrap();
+    let mut pinned = gearup(dir);
+    let replies = stdio_requests_as(&mut pinned, &["--role", "demand"], all());
+    for reply in &replies[1..] {
+        assert_eq!(reply["error"]["message"], "CROSS_ROLE_FORBIDDEN", "{reply}");
+    }
+}
+
+#[test]
+fn listed_tools_carry_hints_and_exact_schemas() {
+    let tmp = tempdir().unwrap();
+    let sized = |mut arguments: Value| {
+        arguments["bytes_base64"] = json!(L_SHAPE);
+        json!({"name":"floorplan.vectorize","arguments":arguments})
+    };
+    let replies = stdio_requests(
+        &mut gearup(tmp.path()),
+        vec![
+            ("tools/list", json!({})),
+            (
+                "tools/call",
+                json!({"name":"floorplan.vectorize","arguments":{"bytes_base64":L_SHAPE}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"floorplan.vectorize",
+                    "arguments":{"bytes_base64":L_SHAPE,"widthMm":8000,"depthMm":6000}}),
+            ),
+            (
+                "tools/call",
+                json!({"name":"floorplan.vectorize",
+                    "arguments":{"bytes_base64":L_SHAPE,"widthMm":8000}}),
+            ),
+            ("tools/call", sized(json!({"widthMm":null}))),
+            ("tools/call", sized(json!({"depthMm":null}))),
+            ("tools/call", sized(json!({"widthMm":null,"depthMm":null}))),
+            ("tools/call", sized(json!({"widthMm":null,"depthMm":6000}))),
+        ],
+    );
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 29);
+    for tool in tools {
+        let hints = tool["annotations"].as_object().unwrap();
+        assert_eq!(hints.len(), 5, "{tool}");
+        assert!(tool["description"].as_str().unwrap().ends_with('.'));
+    }
+    let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+    assert_eq!(
+        find("gearup.run_action")["annotations"]["destructiveHint"],
+        true
+    );
+    // Without a role, the first use of these signs in at the gateway and saves the session.
+    for name in ["gearup.status", "gearup.discover_actions"] {
+        let hints = &find(name)["annotations"];
+        assert_eq!(hints["readOnlyHint"], false, "{name}");
+        assert_eq!(hints["openWorldHint"], true, "{name}");
+        assert_eq!(hints["destructiveHint"], false, "{name}");
+    }
+    assert_eq!(find("gearup.whoami")["annotations"]["readOnlyHint"], true);
+    let list = vec![("tools/list", json!({}))];
+    let pinned = stdio_requests_as(&mut gearup(tmp.path()), &["--role", "demand"], list);
+    let pinned = pinned[1]["result"]["tools"].as_array().unwrap();
+    for name in ["gearup.status", "gearup.discover_actions"] {
+        let tool = pinned.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+    }
+    for name in ["ooxml.pptx_patch", "ooxml.hwpx_patch"] {
+        let request = &find(name)["inputSchema"]["properties"]["request"];
+        let kinds = &request["properties"]["patches"]["items"]["oneOf"];
+        assert_eq!(kinds[0]["properties"]["kind"]["const"], "text");
+        assert_eq!(kinds[1]["properties"]["kind"]["const"], "media");
+        assert!(request["properties"]["expected_revision_sha256"].is_object());
+    }
+    for (reply, unit) in [(&replies[2], "px"), (&replies[3], "mm")] {
+        assert_eq!(reply["result"]["structuredContent"]["result"]["unit"], unit);
+    }
+    assert_eq!(replies[4]["result"]["isError"], true);
+    let error = &replies[4]["result"]["structuredContent"]["error"];
+    assert!(error.as_str().unwrap().contains("must be given together"));
+    // A size of null is not a size that was left out.
+    for reply in &replies[5..] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert!(error.as_str().unwrap().contains("null"), "{reply}");
+    }
 }

@@ -1,7 +1,16 @@
-use crate::{Result, field, read_file};
+use crate::{
+    Error, Result, field, read_opened,
+    safe_file::{self, Fault, Folder},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use gearup_floorplan::{FloorPlanError, raster_size, service::given_number, vectorize_raster};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 pub struct EngineTool {
     pub name: &'static str,
@@ -72,7 +81,7 @@ pub const TOOLS: &[EngineTool] = &[
     ),
 ];
 
-pub fn input_file(tool: &EngineTool, args: &mut Value, path: &Path) -> Result<()> {
+pub fn input_file(tool: &EngineTool, args: &mut Value, file: File) -> Result<()> {
     let (field, limit) = match tool.group() {
         "media" => ("bytesBase64", gearup_media::cutter::MAX_INPUT_BYTES),
         "landing" => (
@@ -92,7 +101,7 @@ pub fn input_file(tool: &EngineTool, args: &mut Value, path: &Path) -> Result<()
     if args.get(field).is_some() {
         return Err("DUPLICATE_INPUT".into());
     }
-    let bytes = read_file(path, limit)?;
+    let bytes = read_opened(file, limit)?;
     args[field] = if field == "geometry" {
         serde_json::from_slice(&bytes).map_err(|_| "INVALID_GEOMETRY_JSON")?
     } else {
@@ -123,34 +132,134 @@ pub fn run(tool: &EngineTool, mut args: Value) -> Result<Value> {
     serde_json::from_str(&handler(&args.to_string())).map_err(|_| "INVALID_ENGINE_RESPONSE".into())
 }
 
-pub fn scoped_path(path: &str, mcp: bool) -> Result<PathBuf> {
+/// Opens an input file. MCP callers name it relative to GEARUP_FILE_ROOT, without any link.
+pub fn open_input(path: &str, mcp: bool) -> Result<File> {
     if !mcp {
-        return Ok(path.into());
+        return File::open(path).map_err(|_| "INPUT_OPEN_FAILED".into());
     }
+    safe_file::open_file(&beneath_root(path)?).map_err(|fault| {
+        match fault {
+            Fault::Link => "PATH_OUTSIDE_ROOT",
+            Fault::WrongKind => "INVALID_FILE_OR_SIZE",
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED",
+            Fault::Missing | Fault::Failed => "INPUT_OPEN_FAILED",
+        }
+        .into()
+    })
+}
+
+/// The path of an output folder that may not exist yet. Nothing is opened.
+pub(crate) fn output_dir(path: &str, mcp: bool) -> Result<PathBuf> {
+    if mcp {
+        beneath_root(path)
+    } else {
+        std::path::absolute(path).map_err(|_| "INVALID_PATH".into())
+    }
+}
+
+/// Opens an output folder, or returns `None` if there is none. MCP callers may not name a link. On
+/// the command line a link is followed once, here, and no longer matters after that.
+pub(crate) fn open_output_dir(path: &str, mcp: bool) -> Result<Option<Folder>> {
+    let mut dir = output_dir(path, mcp)?;
+    if !mcp {
+        dir = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(_) => return Err("INVALID_PATH".into()),
+        };
+    }
+    match Folder::open(&dir) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(Fault::Missing | Fault::WrongKind) => Ok(None),
+        Err(Fault::Link) => Err("PATH_OUTSIDE_ROOT".into()),
+        Err(Fault::Unanchored) => Err("FOLDER_NOT_SUPPORTED".into()),
+        Err(Fault::Failed) => Err("INVALID_PATH".into()),
+    }
+}
+
+/// Like `open_output_dir`, and creates the folder if there is none.
+pub(crate) fn create_output_dir(path: &str, mcp: bool) -> Result<Folder> {
+    let dir = output_dir(path, mcp)?;
+    if mcp {
+        return Folder::create(&dir).map_err(|fault| match fault {
+            Fault::Link => "PATH_OUTSIDE_ROOT".into(),
+            Fault::Unanchored => "FOLDER_NOT_SUPPORTED".into(),
+            _ => "OUTPUT_DIRECTORY_FAILED".into(),
+        });
+    }
+    fs::create_dir_all(dir).map_err(|_| "OUTPUT_DIRECTORY_FAILED")?;
+    open_output_dir(path, mcp)?.ok_or_else(|| "OUTPUT_DIRECTORY_FAILED".into())
+}
+
+/// Joins a relative path to GEARUP_FILE_ROOT. Only opening it through `safe_file` finds the links.
+pub(crate) fn beneath_root(path: &str) -> Result<PathBuf> {
+    let parts = relative_parts(path)?;
+    Ok(file_root()?.join(parts))
+}
+
+pub(crate) fn file_root() -> Result<PathBuf> {
     let root = std::env::var_os("GEARUP_FILE_ROOT").ok_or("FILE_ROOT_REQUIRED")?;
-    let root = Path::new(&root)
-        .canonicalize()
-        .map_err(|_| "INVALID_FILE_ROOT")?;
-    let target = root
-        .join(path)
-        .canonicalize()
-        .map_err(|_| "INPUT_OPEN_FAILED")?;
-    if !target.starts_with(root) {
-        return Err("PATH_OUTSIDE_ROOT".into());
+    fs::canonicalize(root).map_err(|_| "INVALID_FILE_ROOT".into())
+}
+
+/// The names in a relative path. An absolute path, a Windows drive or `..` is refused from its text
+/// alone, so the answer does not tell whether the file exists.
+fn relative_parts(path: &str) -> Result<PathBuf> {
+    let mut parts = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("PATH_OUTSIDE_ROOT".into());
+            }
+        }
     }
-    Ok(target)
+    Ok(parts)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FloorplanInput {
+    source_path: String,
+    #[serde(default, deserialize_with = "given_number")]
+    width_mm: Option<f64>,
+    #[serde(default, deserialize_with = "given_number")]
+    depth_mm: Option<f64>,
+}
+
+/// Traces the walls of a floor plan image. An image does not tell how large the room is, so without
+/// that size the drawing is in pixels, and `unit` says which one it is.
+pub fn vectorize_floorplan(input: &Value, mcp: bool) -> Result<Value> {
+    let input = FloorplanInput::deserialize(input).map_err(|_| "INVALID_ACTION_INPUT")?;
+    let file = open_input(&input.source_path, mcp)?;
+    let bytes = read_opened(file, gearup_floorplan::service::MAX_REQUEST_BYTES * 3 / 4)?;
+    let refused = |error: FloorPlanError| Error::Local(error.to_string());
+    let (width, depth, unit) = match (input.width_mm, input.depth_mm) {
+        (Some(width), Some(depth)) => (width, depth, "mm"),
+        (None, None) => {
+            let (width, height) = raster_size(&bytes).map_err(refused)?;
+            (width.into(), height.into(), "px")
+        }
+        _ => return Err("FLOORPLAN_SIZE_INCOMPLETE".into()),
+    };
+    let svg = vectorize_raster(&bytes, width, depth).map_err(refused)?;
+    Ok(json!({"ok":true,"result":{"svg":svg,"unit":unit}}))
 }
 
 pub fn validate_landing(input: &Value, mcp: bool) -> Result<Value> {
-    let path = scoped_path(field(input, "bundlePath")?, mcp)?;
-    let kind = match path.extension().and_then(|ext| ext.to_str()) {
+    let path = field(input, "bundlePath")?;
+    let file = open_input(path, mcp)?;
+    let kind = match Path::new(path).extension().and_then(|ext| ext.to_str()) {
         Some("zip") => "zip",
         Some("html" | "htm") => "html",
         _ => return Err("UNKNOWN_BUNDLE_KIND".into()),
     };
     let mut args = json!({"kind":kind});
     let tool = TOOLS.iter().find(|t| t.name == "landing.validate").unwrap();
-    input_file(tool, &mut args, &path)?;
+    input_file(tool, &mut args, file)?;
     let report = run(tool, args)?;
     let errors: Vec<_> = report["findings"]
         .as_array()
@@ -159,4 +268,69 @@ pub fn validate_landing(input: &Value, mcp: bool) -> Result<Value> {
         .map(|f| &f["code"])
         .collect();
     Ok(json!({"valid":report["ok"],"errors":errors}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reason<T>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Local(reason)) => reason,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    /// GEARUP_FILE_ROOT is not even read for these, so the text of the path decides on its own.
+    #[test]
+    fn a_path_that_is_not_relative_is_refused_unseen() {
+        let mut paths = vec![
+            "/",
+            "/etc/passwd",
+            "/definitely-nonexistent-host-file-xyz",
+            "..",
+            "../etc/passwd",
+            "a/../../b",
+            "a/..",
+        ];
+        if cfg!(windows) {
+            paths.extend([
+                "C:",
+                "C:plan.png",
+                r"C:\plan.png",
+                r"\plan.png",
+                r"\\host\share\a",
+            ]);
+        }
+        for path in paths {
+            assert_eq!(reason(open_input(path, true)), "PATH_OUTSIDE_ROOT");
+            assert_eq!(reason(open_output_dir(path, true)), "PATH_OUTSIDE_ROOT");
+            assert_eq!(reason(create_output_dir(path, true)), "PATH_OUTSIDE_ROOT");
+        }
+        assert_eq!(relative_parts("./a/./b/").unwrap(), Path::new("a/b"));
+    }
+
+    #[test]
+    fn a_floor_plan_size_of_null_is_not_a_missing_one() {
+        let parse = |input: Value| FloorplanInput::deserialize(&input);
+        let absent = parse(json!({"sourcePath":"a"})).unwrap();
+        assert_eq!((absent.width_mm, absent.depth_mm), (None, None));
+        let given = parse(json!({"sourcePath":"a","widthMm":8000,"depthMm":6000.5})).unwrap();
+        assert_eq!(
+            (given.width_mm, given.depth_mm),
+            (Some(8000.), Some(6000.5))
+        );
+        for size in [
+            json!({"widthMm":null}),
+            json!({"depthMm":null}),
+            json!({"widthMm":null,"depthMm":null}),
+            json!({"widthMm":8000,"depthMm":null}),
+            json!({"widthMm":"8000","depthMm":6000}),
+        ] {
+            let mut input = size;
+            input["sourcePath"] = json!("a");
+            assert!(parse(input.clone()).is_err(), "{input}");
+        }
+    }
 }

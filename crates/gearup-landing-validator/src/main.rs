@@ -4,13 +4,34 @@ use gearup_landing_validator::{
     service::{handle_json_request, REQUEST_LIMIT},
     validate_bundle, UploadKind, ValidateBundleInput,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     env,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     process::ExitCode,
 };
+
+#[derive(Deserialize)]
+struct Reply {
+    ok: bool,
+}
+
+/// Prints the response. The exit code follows its `ok`. A reader that is gone is not a failure.
+fn respond(response: &str) -> io::Result<ExitCode> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{response}").and_then(|()| out.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(ExitCode::SUCCESS),
+        written => written?,
+    }
+    let ok = serde_json::from_str::<Reply>(response).is_ok_and(|reply| reply.ok);
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
 
 fn run() -> Result<String, &'static str> {
     let mut args = env::args().skip(1).peekable();
@@ -48,15 +69,6 @@ fn run() -> Result<String, &'static str> {
     Ok(json!(result).to_string())
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(response) => {
-            println!("{response}");
-            ExitCode::SUCCESS
-        }
-        Err(code) => {
-            println!("{}", json!({"ok":false,"error":{"code":code}}));
-            ExitCode::FAILURE
-        }
-    }
+fn main() -> io::Result<ExitCode> {
+    respond(&run().unwrap_or_else(|code| json!({"ok":false,"error":{"code":code}}).to_string()))
 }
